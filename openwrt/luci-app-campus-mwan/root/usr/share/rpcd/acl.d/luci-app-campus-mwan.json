@@ -1,0 +1,17 @@
+{
+  "luci-app-campus-mwan": {
+    "description": "Grant UCI and ubus RPC access for CampusMWAN",
+    "read": {
+      "uci": [ "campusmwan" ],
+      "ubus": {
+        "luci.campusmwan": [ "stats" ]
+      }
+    },
+    "write": {
+      "uci": [ "campusmwan" ],
+      "ubus": {
+        "luci.campusmwan": [ "set_mode", "pin_client", "reload" ]
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "mwan-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya = "0.13"
+libc = "0.2"
+mwan-common = { path = "../mwan-common", features = ["user"] }

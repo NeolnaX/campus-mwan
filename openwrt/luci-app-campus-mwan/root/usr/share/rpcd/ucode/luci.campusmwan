@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+// In-process rpcd ucode backend for CampusMWAN (zero-fork tmpfs telemetry + SIGHUP BPF hot-reload).
+
+'use strict';
+
+import { readfile } from 'fs';
+import { cursor } from 'uci';
+
+const VALID_MODES = { failover: true, weighted: true, lowest_rtt: true };
+const VALID_STICKY = { none: true, flow: true, dst: true, src: true };
+
+const methods = {
+	stats: {
+		call: function() {
+			const raw = readfile('/tmp/campus-mwan/mwan_stats.json');
+			let data = null;
+			if (raw) {
+				try { data = json(raw); } catch (e) {}
+			}
+			if (!data) {
+				return {
+					running: false,
+					ts: time(),
+					uptime_s: 0,
+					iface: 'br-lan',
+					mode: 'failover',
+					sticky_mode: 'dst',
+					global: {
+						total_pkts: 0, total_bytes: 0, total_bps: 0, total_pps: 0,
+						bypassed_local: 0, client_hits: 0, lpm_hits: 0,
+						sticky_hits: 0, sticky_misses: 0, failover_reroutes: 0,
+						no_wan_up: 0, healthy_wans: 0, configured_wans: 0
+					},
+					rules: { client_count: 0, lpm_count: 0 },
+					wans: []
+				};
+			}
+			data.running = (time() - (data.ts ?? 0)) < 10;
+			return data;
+		}
+	},
+
+	set_mode: {
+		args: {
+			mode: 'failover',
+			sticky_mode: ''
+		},
+		call: function(req) {
+			const mode = req.args?.mode ?? '';
+			if (!VALID_MODES[mode])
+				return { ok: false, error: 'invalid mode' };
+
+			const sticky = req.args?.sticky_mode ?? '';
+			if (sticky && !VALID_STICKY[sticky])
+				return { ok: false, error: 'invalid sticky_mode' };
+
+			const u = cursor();
+			u.load('campusmwan');
+			u.set('campusmwan', 'main', 'mode', mode);
+			if (sticky)
+				u.set('campusmwan', 'main', 'sticky_mode', sticky);
+			u.commit('campusmwan');
+			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
+			return { ok: true, mode, sticky_mode: sticky || undefined };
+		}
+	},
+
+	pin_client: {
+		args: {
+			ip: '',
+			target: '',
+			fallback: 1
+		},
+		call: function(req) {
+			const ip = req.args?.ip ?? '';
+			const m = match(ip, /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+			if (!m || +m[1] > 255 || +m[2] > 255 || +m[3] > 255 || +m[4] > 255)
+				return { ok: false, error: 'invalid ip' };
+
+			const target = req.args?.target ?? '';
+			if (!match(target, /^[A-Za-z0-9_-]{1,32}$/))
+				return { ok: false, error: 'invalid target wan' };
+
+			const fb = +(req.args?.fallback ?? 1) ? '1' : '0';
+
+			const u = cursor();
+			u.load('campusmwan');
+			let sid = null;
+			u.foreach('campusmwan', 'rule', (s) => {
+				if (s.type == 'client' && s.match == ip)
+					sid = s['.name'];
+			});
+			if (!sid)
+				sid = u.add('campusmwan', 'rule');
+			u.set('campusmwan', sid, 'enabled', '1');
+			u.set('campusmwan', sid, 'type', 'client');
+			u.set('campusmwan', sid, 'match', ip);
+			u.set('campusmwan', sid, 'action', 'pin');
+			u.set('campusmwan', sid, 'target', target);
+			u.set('campusmwan', sid, 'fallback', fb);
+			u.commit('campusmwan');
+			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
+			return { ok: true, ip, target, fallback: fb };
+		}
+	},
+
+	reload: {
+		call: function() {
+			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
+			return { ok: true };
+		}
+	}
+};
+
+return { 'luci.campusmwan': methods };

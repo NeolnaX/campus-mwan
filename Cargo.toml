@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "mwan-common",
+    "mwan-core",
+    "xtask",
+]
+exclude = [
+    "mwan-ebpf",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

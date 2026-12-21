@@ -1,0 +1,14 @@
+{
+  "admin/network/campusmwan": {
+    "title": "CampusMWAN 多线分流",
+    "order": 42,
+    "action": {
+      "type": "view",
+      "path": "campusmwan/main"
+    },
+    "depends": {
+      "acl": [ "luci-app-campus-mwan" ],
+      "uci": { "campusmwan": true }
+    }
+  }
+}
