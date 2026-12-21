@@ -11,11 +11,11 @@ LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
                   ├─ 2. CLIENT_POLICY (HashMap<src_ipv4, PolicyRule>) — per-client pin/mode override
                   ├─ 3. POLICY_LPM    (LpmTrie<dst_cidr, PolicyRule>) — destination CIDR routing
                   ├─ 4. STICKY_FLOW   (LruHashMap<hash, StickyEntry>, 16K slots) — session stickiness
-                  ├─ 5. WAN_TABLE     (Array<WanState>, up to 8 WANs) — Failover / Weighted / Lowest-RTT
-                  └─ 6. Stamp skb->mark high nibble (0xF000_0000), return TC_ACT_UNSPEC (-1)
+                  ├─ 5. WAN_TABLE     (Array<WanState>, up to 24 WANs) — Failover / Weighted / Lowest-RTT
+                  └─ 6. Stamp skb->mark high 6 bits (0xFC00_0000), return TCX_NEXT / TC_ACT_UNSPEC (-1)
                                           │
                                           ▼
-                  Linux FIB (`ip rule fwmark 0x10000000/0xf0000000 lookup 1000..1007`)
+                  Linux FIB (`ip rule fwmark 0x04000000/0xfc000000 lookup 1000..1023`)
                                           │
                                           ▼
                   Standard nftables/iptables MASQUERADE on WAN1..WAN8
@@ -33,13 +33,13 @@ LAN Client ──► br-lan (clsact ingress: mwan_lan_ingress)
 |---|---|---|---|
 | `ua2f-rs` | `0x000F_FFFF` | Pass-through / HTTP rewrite marks | `clsact` (`SchedClassifier`) |
 | `campus-qos` | `0x0100_0000` | P1-Media mark | `clsact` (`SchedClassifier`) |
-| **`campus-mwan`** | **`0xF000_0000`** | `0x1000_0000` (WAN0) .. `0x8000_0000` (WAN7) | **`clsact` (`SchedClassifier`) ingress** |
+| **`campus-mwan`** | **`0xFC00_0000`** | `0x0400_0000` (WAN0) .. `0x6000_0000` (WAN23) | **`SchedClassifier` (TCX / `clsact`) ingress** |
 
 > **Note on Flow Offloading**: Software/hardware flow offloading bypasses `clsact` ingress for already-offloaded established flows. Existing sticky sessions continue on their assigned WAN, while mid-stream failover on offloaded flows requires disabling flow offloading or enabling `flush_ct_on_fail`.
 
 ## Features (v0.1)
 
-- **Up to 8 IPv4 WANs** (`MAX_WANS = 8`) with three routing modes:
+- **Up to 24 IPv4 WANs** (`MAX_WANS = 24`, sufficient for 10×2 dual-channel single-line multi-dial) with three routing modes:
   - `failover`: lowest `metric` among healthy WANs
   - `weighted`: deterministic hash-based weighted load balancing across healthy WANs
   - `lowest_rtt`: automatically routes new flows via the healthy WAN with lowest EWMA RTT

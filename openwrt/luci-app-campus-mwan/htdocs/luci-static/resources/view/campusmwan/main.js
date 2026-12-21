@@ -243,7 +243,7 @@ return view.extend({
 			E('div', { 'class': 'cm-hero' }, [
 				E('div', {}, [
 					E('div', { 'style': 'font-size:18px;font-weight:700;margin-bottom:4px;' }, 'CampusMWAN · Rust + Aya eBPF 多线策略路由'),
-					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '基于 br-lan clsact (SchedClassifier) 的现代 mwan3 替代 · 仅占用 skb->mark 高 4 位 (0xF0000000)，与 ua2f-rs / campus-qos 零冲突共存。')
+					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '基于 br-lan eBPF (TCX / clsact) 的现代 mwan3 替代 · 最多支持 24 条 WAN 出口 · 仅占用 skb->mark 高 6 位 (0xFC000000)，与 ua2f-rs / campus-qos 零冲突共存。')
 				]),
 				E('div', { 'class': 'cm-ctrls' }, [
 					E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function() { switchMode('failover'); } }, '主备容灾'),
@@ -289,7 +289,7 @@ return view.extend({
 		o = s.option(form.Flag, 'flush_ct_on_fail', _('出口故障时定向清理该出口失效 conntrack')); o.default = '0'; o.rmempty = false;
 		o = s.option(form.Flag, 'preserve_mark', _('尊重已有高 4 位 fwmark（外部工具已标记时不覆盖）')); o.default = '0'; o.rmempty = false;
 
-		s = m.section(form.GridSection, 'interface', _('WAN 出口接口与健康探测（最多 8 条）'));
+		s = m.section(form.GridSection, 'interface', _('WAN 出口接口与健康探测（最多 24 条）'));
 		s.addremove = true;
 		s.anonymous = false;
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;

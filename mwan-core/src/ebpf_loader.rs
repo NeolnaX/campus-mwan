@@ -7,8 +7,8 @@ use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
 use mwan_common::{
-    ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry, WanCounters, WanState,
-    MAX_WANS,
+    compute_wan_schedule, ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry,
+    WanCounters, WanSchedule, WanState, MAX_WANS,
 };
 
 use crate::config::LoadedConfig;
@@ -20,6 +20,8 @@ pub struct MwanEbpfEngine {
     active_lpm_keys: HashSet<(u32, u32)>,
     last_mode: Option<u32>,
     last_sticky_mode: Option<u32>,
+    wan_cache: [WanState; MAX_WANS],
+    wan_count: u32,
 }
 
 impl MwanEbpfEngine {
@@ -64,6 +66,8 @@ impl MwanEbpfEngine {
             active_lpm_keys: HashSet::new(),
             last_mode: None,
             last_sticky_mode: None,
+            wan_cache: [WanState::default(); MAX_WANS],
+            wan_count: 0,
         };
         engine.apply_config(cfg, health_snapshot)?;
         Ok(engine)
@@ -105,10 +109,13 @@ impl MwanEbpfEngine {
                 } else {
                     WanState::default()
                 };
+                self.wan_cache[slot] = state;
                 wmap.set(slot as u32, state, 0)
                     .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
             }
+            self.wan_count = cfg.global.wan_count;
         }
+        self.push_schedule()?;
 
         // 2. Sync CLIENT_POLICY
         {
@@ -175,25 +182,40 @@ impl MwanEbpfEngine {
         Ok(())
     }
 
-    /// Sub-millisecond single-slot health and RTT update into kernel `WAN_TABLE`.
+    /// Recomputes and writes O(1) `WAN_SCHED` lookup table into kernel BPF map.
+    fn push_schedule(&mut self) -> Result<(), String> {
+        let sched = compute_wan_schedule(&self.wan_cache, self.wan_count);
+        let mut smap: Array<_, WanSchedule> = self
+            .bpf
+            .map_mut("WAN_SCHED")
+            .ok_or_else(|| "WAN_SCHED map missing".to_string())?
+            .try_into()
+            .map_err(|e| format!("WAN_SCHED cast failed: {e}"))?;
+        smap.set(0, sched, 0)
+            .map_err(|e| format!("WAN_SCHED set failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Sub-millisecond single-slot health and RTT update into kernel `WAN_TABLE` and `WAN_SCHED`.
     pub fn update_wan_health(&mut self, slot: u32, up: bool, rtt_us: u32) -> Result<(), String> {
         if slot >= MAX_WANS as u32 {
             return Err(format!("invalid WAN slot {slot}"));
         }
-        let mut wmap: Array<_, WanState> = self
-            .bpf
-            .map_mut("WAN_TABLE")
-            .ok_or_else(|| "WAN_TABLE map missing".to_string())?
-            .try_into()
-            .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
-        let mut cur = wmap
-            .get(&slot, 0)
-            .map_err(|e| format!("WAN_TABLE[{slot}] get failed: {e}"))?;
-        cur.up = u32::from(up);
-        cur.rtt_us = rtt_us;
-        wmap.set(slot, cur, 0)
-            .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
-        Ok(())
+        {
+            let mut wmap: Array<_, WanState> = self
+                .bpf
+                .map_mut("WAN_TABLE")
+                .ok_or_else(|| "WAN_TABLE map missing".to_string())?
+                .try_into()
+                .map_err(|e| format!("WAN_TABLE cast failed: {e}"))?;
+            let mut cur = self.wan_cache[slot as usize];
+            cur.up = u32::from(up);
+            cur.rtt_us = rtt_us;
+            self.wan_cache[slot as usize] = cur;
+            wmap.set(slot, cur, 0)
+                .map_err(|e| format!("WAN_TABLE[{slot}] set failed: {e}"))?;
+        }
+        self.push_schedule()
     }
 
     /// Clears `STICKY_FLOW` entries when routing mode changes so new selection takes effect immediately.

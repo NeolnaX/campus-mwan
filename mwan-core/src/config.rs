@@ -403,12 +403,12 @@ wan wan2 eth2 1 20 1001 icmp 114.114.114.114 2000 1000 2 2 -
         assert!(cfg.flush_ct_on_fail);
 
         assert_eq!(cfg.wans[0].name, "wan1");
-        assert_eq!(cfg.wans[0].fwmark, 0x1000_0000);
+        assert_eq!(cfg.wans[0].fwmark, 0x0400_0000);
         assert_eq!(cfg.wans[0].gateway, Some(Ipv4Addr::new(10, 0, 1, 1)));
         assert_eq!(cfg.wans[0].targets.len(), 2);
 
         assert_eq!(cfg.wans[1].name, "wan2");
-        assert_eq!(cfg.wans[1].fwmark, 0x2000_0000);
+        assert_eq!(cfg.wans[1].fwmark, 0x0800_0000);
         assert_eq!(cfg.wans[1].gateway, None);
         assert_eq!(cfg.wans[1].probe_mode, ProbeMode::Icmp);
 

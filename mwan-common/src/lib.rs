@@ -1,12 +1,13 @@
 #![no_std]
 
-pub const MAX_WANS: usize = 8;
-pub const MWAN_EBPF_ABI_VERSION: u32 = 1;
+pub const MAX_WANS: usize = 24;
+pub const WEIGHT_TABLE_LEN: usize = 128;
+pub const MWAN_EBPF_ABI_VERSION: u32 = 2;
 
-/// High 4 bits of skb->mark reserved for policy routing (0x1000_0000 .. 0x8000_0000).
+/// High 6 bits of skb->mark reserved for policy routing (slots 0..23 -> 0x0400_0000 .. 0x6000_0000).
 /// Strictly orthogonal to ua2f-rs (0x000f_ffff) and campus-qos media mark (0x0100_0000).
-pub const MWAN_MARK_MASK: u32 = 0xF000_0000;
-pub const MWAN_MARK_SHIFT: u32 = 28;
+pub const MWAN_MARK_MASK: u32 = 0xFC00_0000;
+pub const MWAN_MARK_SHIFT: u32 = 26;
 
 /// Routing selection modes.
 pub const MODE_FAILOVER: u32 = 0;
@@ -91,6 +92,32 @@ pub struct WanState {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WanSchedule {
+    /// Precomputed best healthy WAN slot for MODE_FAILOVER (-1 if no WAN healthy).
+    pub best_failover: i32,
+    /// Precomputed best healthy WAN slot for MODE_LOWEST_RTT (-1 if no WAN healthy).
+    pub best_lowest_rtt: i32,
+    /// 1 if at least one healthy WAN populates `weighted_ring`, 0 otherwise.
+    pub weighted_valid: u32,
+    pub pad: u32,
+    /// Power-of-2 (128-slot) pre-expanded weighted distribution table for O(1) eBPF lookup (`hash & 127`).
+    pub weighted_ring: [u8; WEIGHT_TABLE_LEN],
+}
+
+impl Default for WanSchedule {
+    fn default() -> Self {
+        Self {
+            best_failover: -1,
+            best_lowest_rtt: -1,
+            weighted_valid: 0,
+            pad: 0,
+            weighted_ring: [0u8; WEIGHT_TABLE_LEN],
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PolicyRule {
     /// RULE_ACTION_DEFAULT / RULE_ACTION_PIN / RULE_ACTION_MODE.
@@ -138,6 +165,8 @@ pub struct GlobalCounters {
 unsafe impl aya::Pod for GlobalConfig {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for WanState {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for WanSchedule {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PolicyRule {}
 #[cfg(feature = "user")]
@@ -230,6 +259,119 @@ pub fn select_wan_slot(wans: &[WanState; MAX_WANS], wan_count: u32, mode: u32, h
     best_idx
 }
 
+/// Builds an O(1) `WanSchedule` snapshot from the current `WAN_TABLE` for zero-loop eBPF lookup.
+pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanSchedule {
+    let mut sched = WanSchedule::default();
+    let limit = if (wan_count as usize) > MAX_WANS {
+        MAX_WANS
+    } else {
+        wan_count as usize
+    };
+    if limit == 0 {
+        return sched;
+    }
+
+    sched.best_failover = select_wan_slot(wans, wan_count, MODE_FAILOVER, 0);
+    sched.best_lowest_rtt = select_wan_slot(wans, wan_count, MODE_LOWEST_RTT, 0);
+
+    let mut total_w: u64 = 0;
+    let mut first_healthy: i32 = -1;
+    let mut i = 0usize;
+    while i < limit {
+        if wans[i].enabled != 0 && wans[i].up != 0 {
+            if first_healthy < 0 {
+                first_healthy = i as i32;
+            }
+            let w = if wans[i].weight > 0 { wans[i].weight } else { 1 };
+            total_w += w as u64;
+        }
+        i += 1;
+    }
+    if total_w == 0 || first_healthy < 0 {
+        return sched;
+    }
+
+    // Proportional fill across all 128 slots so eBPF needs only `(hash & 127)` with zero modulo/loops.
+    let mut counts = [0usize; MAX_WANS];
+    let mut assigned: usize = 0;
+    i = 0;
+    while i < limit {
+        if wans[i].enabled != 0 && wans[i].up != 0 {
+            let w = if wans[i].weight > 0 { wans[i].weight } else { 1 } as u64;
+            let mut c = ((w * (WEIGHT_TABLE_LEN as u64)) / total_w) as usize;
+            if c == 0 {
+                c = 1;
+            }
+            counts[i] = c;
+            assigned += c;
+        }
+        i += 1;
+    }
+
+    // Trim if min-1 guarantee pushed sum above WEIGHT_TABLE_LEN
+    while assigned > WEIGHT_TABLE_LEN {
+        let mut max_idx = 0usize;
+        let mut max_c = 0usize;
+        i = 0;
+        while i < limit {
+            if counts[i] > max_c {
+                max_c = counts[i];
+                max_idx = i;
+            }
+            i += 1;
+        }
+        if max_c <= 1 {
+            break;
+        }
+        counts[max_idx] -= 1;
+        assigned -= 1;
+    }
+
+    // Distribute remaining slots to healthy WANs with largest fractional remainder
+    while assigned < WEIGHT_TABLE_LEN {
+        let mut best_i = first_healthy as usize;
+        let mut best_rem: i64 = i64::MIN;
+        i = 0;
+        while i < limit {
+            if wans[i].enabled != 0 && wans[i].up != 0 {
+                let w = if wans[i].weight > 0 { wans[i].weight } else { 1 } as i64;
+                let rem = w * (WEIGHT_TABLE_LEN as i64) - (counts[i] as i64) * (total_w as i64);
+                if rem > best_rem {
+                    best_rem = rem;
+                    best_i = i;
+                }
+            }
+            i += 1;
+        }
+        counts[best_i] += 1;
+        assigned += 1;
+    }
+
+    // Interleave entries cleanly (stride fill) so adjacent hashes spread evenly across WANs
+    let mut pos = 0usize;
+    let mut rem_counts = counts;
+    while pos < WEIGHT_TABLE_LEN {
+        let mut progressed = false;
+        i = 0;
+        while i < limit && pos < WEIGHT_TABLE_LEN {
+            if rem_counts[i] > 0 {
+                sched.weighted_ring[pos] = i as u8;
+                rem_counts[i] -= 1;
+                pos += 1;
+                progressed = true;
+            }
+            i += 1;
+        }
+        if !progressed {
+            sched.weighted_ring[pos] = first_healthy as u8;
+            pos += 1;
+        }
+    }
+
+    sched.weighted_valid = 1;
+    sched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +455,32 @@ mod tests {
         let ip_host = u32::from_be_bytes([10, 88, 1, 0]);
         let key_u32 = ipv4_to_lpm_key(ip_host);
         assert_eq!(key_u32.to_ne_bytes(), [10, 88, 1, 0]);
+    }
+
+    #[test]
+    fn schedule_precomputes_o1_ring_for_3_to_1_and_20_wans() {
+        let mut wans = [WanState::default(); MAX_WANS];
+        wans[0] = mk_wan(1, 3, 10, 40_000, 0);
+        wans[1] = mk_wan(1, 1, 20, 12_000, 1);
+        let s = compute_wan_schedule(&wans, 2);
+        assert_eq!(s.best_failover, 0);
+        assert_eq!(s.best_lowest_rtt, 1);
+        assert_eq!(s.weighted_valid, 1);
+        let c0 = s.weighted_ring.iter().filter(|&&x| x == 0).count();
+        let c1 = s.weighted_ring.iter().filter(|&&x| x == 1).count();
+        assert_eq!(c0, 96);
+        assert_eq!(c1, 32);
+
+        // 20 equal lines (10 accounts x 2 channels)
+        let mut w20 = [WanState::default(); MAX_WANS];
+        for i in 0..20usize {
+            w20[i] = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
+        }
+        let s20 = compute_wan_schedule(&w20, 20);
+        assert_eq!(s20.weighted_valid, 1);
+        for i in 0..20u8 {
+            let cnt = s20.weighted_ring.iter().filter(|&&x| x == i).count();
+            assert!((6..=7).contains(&cnt), "slot {i} got {cnt} slots");
+        }
     }
 }

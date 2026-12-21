@@ -543,7 +543,7 @@ impl ProberManager {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
-        let pid_base = (std::process::id() & 0x0FFF) as u16;
+        let pid_base = (std::process::id() & 0x07FF) as u16;
 
         for (idx, wan) in wans.iter().cloned().enumerate() {
             if !wan.enabled || wan.probe_mode == ProbeMode::None || wan.targets.is_empty() {
@@ -552,7 +552,7 @@ impl ProberManager {
             let init_up = initial_up.get(idx).copied().unwrap_or(true);
             let stop_c = Arc::clone(&stop);
             let tx_c = tx.clone();
-            let ident = (pid_base << 4) | ((wan.slot as u16) & 0x0F);
+            let ident = (pid_base << 5) | ((wan.slot as u16) & 0x1F);
 
             let handle = thread::spawn(move || {
                 let mut sm = HealthStateMachine::new(init_up, wan.down_count, wan.up_count);

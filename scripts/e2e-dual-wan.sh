@@ -189,8 +189,8 @@ else
     ip netns exec ns_mw_rtr tc filter show dev br_mw_lan ingress 2>&1 || true
 fi
 
-if ip -n ns_mw_rtr rule show | grep -q "0x10000000/0xf0000000 lookup 1000" && \
-   ip -n ns_mw_rtr rule show | grep -q "0x20000000/0xf0000000 lookup 1001" && \
+if ip -n ns_mw_rtr rule show | grep -q "0x4000000/0xfc000000 lookup 1000" && \
+   ip -n ns_mw_rtr rule show | grep -q "0x8000000/0xfc000000 lookup 1001" && \
    ip -n ns_mw_rtr rule show | grep -q "suppress_prefixlength 0"; then
     pass "Automatic ip rule fwmark (1000/1001) + suppress_prefixlength 0 configured"
 else
@@ -374,8 +374,8 @@ wait "$MWAN_PID" || true
 MWAN_PID=""
 sleep 0.3
 
-if ! ip -n ns_mw_rtr rule show | grep -q "0x10000000/0xf0000000" && \
-   ! ip -n ns_mw_rtr rule show | grep -q "0x20000000/0xf0000000" && \
+if ! ip -n ns_mw_rtr rule show | grep -q "0x4000000/0xfc000000" && \
+   ! ip -n ns_mw_rtr rule show | grep -q "0x8000000/0xfc000000" && \
    ! is_mwan_attached; then
     pass "Clean SIGTERM teardown removed ip rules and detached eBPF classifier"
 else

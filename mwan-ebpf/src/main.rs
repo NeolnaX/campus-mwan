@@ -8,10 +8,10 @@ use aya_ebpf::{
     programs::TcContext,
 };
 use mwan_common::{
-    ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry, WanCounters, WanState,
-    CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_LOWEST_RTT, MODE_WEIGHTED, MWAN_MARK_MASK,
-    RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST, STICKY_FLOW as STICKY_MODE_FLOW, STICKY_NONE,
-    STICKY_SRC,
+    ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry, WanCounters,
+    WanSchedule, WanState, CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_LOWEST_RTT, MODE_WEIGHTED,
+    MWAN_MARK_MASK, RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST, STICKY_FLOW as STICKY_MODE_FLOW,
+    STICKY_NONE, STICKY_SRC, WEIGHT_TABLE_LEN,
 };
 
 // Return TC_ACT_UNSPEC (-1) so downstream clsact classifiers on br-lan
@@ -34,6 +34,9 @@ static GLOBAL_CFG: Array<GlobalConfig> = Array::with_max_entries(1, 0);
 
 #[map]
 static WAN_TABLE: Array<WanState> = Array::with_max_entries(MAX_WANS as u32, 0);
+
+#[map]
+static WAN_SCHED: Array<WanSchedule> = Array::with_max_entries(1, 0);
 
 #[map]
 static CLIENT_POLICY: HashMap<u32, PolicyRule> = HashMap::with_max_entries(256, 0);
@@ -148,110 +151,29 @@ fn is_wan_healthy(wan_idx: u32) -> bool {
 
 #[inline(never)]
 fn select_wan_from_map(mode: u32, hash: u32, wan_count: u32) -> i32 {
-    let limit = if wan_count > MAX_WANS as u32 {
-        MAX_WANS as u32
-    } else {
-        wan_count
-    };
-    if limit == 0 {
+    if wan_count == 0 {
         return -1;
     }
-
-    if mode == MODE_WEIGHTED {
-        let mut total_w: u32 = 0;
-        let mut i: u32 = 0;
-        while i < MAX_WANS as u32 {
-            if i < limit {
-                if let Some(w) = WAN_TABLE.get_ptr(i) {
-                    unsafe {
-                        if (*w).enabled != 0 && (*w).up != 0 {
-                            let wt = if (*w).weight > 0 { (*w).weight } else { 1 };
-                            total_w = total_w.saturating_add(wt);
-                        }
-                    }
-                }
+    let Some(sched) = WAN_SCHED.get_ptr(0) else {
+        return -1;
+    };
+    unsafe {
+        if mode == MODE_WEIGHTED {
+            if (*sched).weighted_valid == 0 {
+                return -1;
             }
-            i += 1;
-        }
-        if total_w == 0 {
+            let idx = (hash as usize) & (WEIGHT_TABLE_LEN - 1);
+            let slot = (*sched).weighted_ring[idx] as u32;
+            if slot < MAX_WANS as u32 {
+                return slot as i32;
+            }
             return -1;
         }
-        let target = hash % total_w;
-        let mut acc: u32 = 0;
-        let mut j: u32 = 0;
-        while j < MAX_WANS as u32 {
-            if j < limit {
-                if let Some(w) = WAN_TABLE.get_ptr(j) {
-                    unsafe {
-                        if (*w).enabled != 0 && (*w).up != 0 {
-                            let wt = if (*w).weight > 0 { (*w).weight } else { 1 };
-                            acc = acc.saturating_add(wt);
-                            if target < acc {
-                                return j as i32;
-                            }
-                        }
-                    }
-                }
-            }
-            j += 1;
+        if mode == MODE_LOWEST_RTT {
+            return (*sched).best_lowest_rtt;
         }
-        return -1;
+        (*sched).best_failover
     }
-
-    if mode == MODE_LOWEST_RTT {
-        let mut best_idx: i32 = -1;
-        let mut best_rtt: u32 = u32::MAX;
-        let mut best_metric: u32 = u32::MAX;
-        let mut i: u32 = 0;
-        while i < MAX_WANS as u32 {
-            if i < limit {
-                if let Some(w) = WAN_TABLE.get_ptr(i) {
-                    unsafe {
-                        if (*w).enabled != 0 && (*w).up != 0 {
-                            let rtt = if (*w).rtt_us > 0 {
-                                (*w).rtt_us
-                            } else {
-                                u32::MAX - 1
-                            };
-                            let metric = (*w).metric;
-                            if best_idx < 0
-                                || rtt < best_rtt
-                                || (rtt == best_rtt && metric < best_metric)
-                            {
-                                best_idx = i as i32;
-                                best_rtt = rtt;
-                                best_metric = metric;
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        return best_idx;
-    }
-
-    // Default: MODE_FAILOVER (lowest metric among enabled & UP WANs)
-    let mut best_idx: i32 = -1;
-    let mut best_metric: u32 = u32::MAX;
-    let mut i: u32 = 0;
-    while i < MAX_WANS as u32 {
-        if i < limit {
-            if let Some(w) = WAN_TABLE.get_ptr(i) {
-                unsafe {
-                    if (*w).enabled != 0 && (*w).up != 0 {
-                        let metric = (*w).metric;
-                        if best_idx < 0 || metric < best_metric {
-                            best_idx = i as i32;
-                            best_metric = metric;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    best_idx
 }
 
 #[inline(never)]
