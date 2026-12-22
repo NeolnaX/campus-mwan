@@ -56,11 +56,12 @@ define Build/Compile
 endef
 
 define Package/campus-mwan/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/campus-mwan $(1)/etc/config $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/campus-mwan $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/mwan-core $(1)/usr/bin/mwan-core
 	$(INSTALL_DATA) ./files/mwan-ebpf $(1)/usr/lib/campus-mwan/mwan-ebpf
 	$(INSTALL_CONF) ./files/campusmwan.config $(1)/etc/config/campusmwan
 	$(INSTALL_BIN) ./files/campusmwan.init $(1)/etc/init.d/campusmwan
+	$(INSTALL_BIN) ./files/campusmwan.hotplug $(1)/etc/hotplug.d/iface/75-campusmwan
 endef
 
 $(eval $(call BuildPackage,campus-mwan))

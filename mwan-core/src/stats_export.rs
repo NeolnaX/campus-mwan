@@ -33,6 +33,9 @@ pub struct StatsExporter {
     prev_global_pkts: u64,
     prev_wan_bytes: Vec<u64>,
     prev_wan_pkts: Vec<u64>,
+    prev_dev_rx_bytes: Vec<u64>,
+    prev_dev_tx_bytes: Vec<u64>,
+    dev_initialized: Vec<bool>,
 }
 
 impl StatsExporter {
@@ -45,6 +48,9 @@ impl StatsExporter {
             prev_global_pkts: 0,
             prev_wan_bytes: vec![0; wan_count],
             prev_wan_pkts: vec![0; wan_count],
+            prev_dev_rx_bytes: vec![0; wan_count],
+            prev_dev_tx_bytes: vec![0; wan_count],
+            dev_initialized: vec![false; wan_count],
         }
     }
 
@@ -75,6 +81,35 @@ impl StatsExporter {
         if self.prev_wan_bytes.len() != cfg.wans.len() {
             self.prev_wan_bytes.resize(cfg.wans.len(), 0);
             self.prev_wan_pkts.resize(cfg.wans.len(), 0);
+            self.prev_dev_rx_bytes.resize(cfg.wans.len(), 0);
+            self.prev_dev_tx_bytes.resize(cfg.wans.len(), 0);
+            self.dev_initialized.resize(cfg.wans.len(), false);
+        }
+
+        // Sample actual kernel NIC RX/TX byte counters per WAN so users see real download + upload throughput
+        // (mwan-ebpf runs on br-lan ingress and only counts pre-routing LAN->WAN marked traffic).
+        let mut dev_stats: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(cfg.wans.len());
+        let mut total_dev_rx_bps: u64 = 0;
+        let mut total_dev_tx_bps: u64 = 0;
+        for (i, wc) in cfg.wans.iter().enumerate() {
+            let cur_rx = read_dev_stat_bytes(&wc.dev, "rx_bytes");
+            let cur_tx = read_dev_stat_bytes(&wc.dev, "tx_bytes");
+            let (rx_bps, tx_bps) = if valid_dt && self.dev_initialized[i] {
+                (
+                    (cur_rx.saturating_sub(self.prev_dev_rx_bytes[i]) as f64 / dt_s) as u64,
+                    (cur_tx.saturating_sub(self.prev_dev_tx_bytes[i]) as f64 / dt_s) as u64,
+                )
+            } else {
+                (0, 0)
+            };
+            total_dev_rx_bps = total_dev_rx_bps.saturating_add(rx_bps);
+            total_dev_tx_bps = total_dev_tx_bps.saturating_add(tx_bps);
+            dev_stats.push((cur_rx, cur_tx, rx_bps, tx_bps));
+            if valid_dt || !self.dev_initialized[i] {
+                self.prev_dev_rx_bytes[i] = cur_rx;
+                self.prev_dev_tx_bytes[i] = cur_tx;
+                self.dev_initialized[i] = true;
+            }
         }
 
         let ts = SystemTime::now()
@@ -113,6 +148,8 @@ impl StatsExporter {
         json.push_str(&format!("\"total_bytes\":{},", g.total_bytes));
         json.push_str(&format!("\"total_bps\":{total_bps},"));
         json.push_str(&format!("\"total_pps\":{total_pps},"));
+        json.push_str(&format!("\"total_dev_rx_bps\":{total_dev_rx_bps},"));
+        json.push_str(&format!("\"total_dev_tx_bps\":{total_dev_tx_bps},"));
         json.push_str(&format!("\"bypassed_local\":{},", g.bypassed_local));
         json.push_str(&format!("\"client_hits\":{},", g.client_hits));
         json.push_str(&format!("\"lpm_hits\":{},", g.lpm_hits));
@@ -147,6 +184,8 @@ impl StatsExporter {
             } else {
                 0
             };
+            let (dev_rx_bytes, dev_tx_bytes, dev_rx_bps, dev_tx_bps) =
+                dev_stats.get(i).copied().unwrap_or((0, 0, 0, 0));
             let gw_str = gateways
                 .get(i)
                 .and_then(|g| *g)
@@ -176,6 +215,10 @@ impl StatsExporter {
             json.push_str(&format!("\"bytes\":{},", cnt.bytes));
             json.push_str(&format!("\"bps\":{bps},"));
             json.push_str(&format!("\"pps\":{pps},"));
+            json.push_str(&format!("\"dev_rx_bytes\":{dev_rx_bytes},"));
+            json.push_str(&format!("\"dev_tx_bytes\":{dev_tx_bytes},"));
+            json.push_str(&format!("\"dev_rx_bps\":{dev_rx_bps},"));
+            json.push_str(&format!("\"dev_tx_bps\":{dev_tx_bps},"));
             json.push_str(&format!("\"sticky_hits\":{},", cnt.sticky_hits));
             json.push_str(&format!("\"failover_reroutes\":{},", cnt.failover_reroutes));
             json.push_str(&format!("\"last_change_ago_s\":{ago_s}"));
@@ -204,6 +247,17 @@ impl StatsExporter {
             .map_err(|e| format!("rename stats {} failed: {e}", path.display()))?;
         Ok(())
     }
+}
+
+fn read_dev_stat_bytes(dev: &str, stat_name: &str) -> u64 {
+    if dev.is_empty() || dev.contains('/') || dev.contains("..") {
+        return 0;
+    }
+    let path = format!("/sys/class/net/{dev}/statistics/{stat_name}");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn escape_json(s: &str) -> String {

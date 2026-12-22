@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -176,6 +176,7 @@ struct RawRule {
 pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
     let mut cfg = LoadedConfig::default();
     let mut raw_rules: Vec<RawRule> = Vec::new();
+    let mut used_tables: HashSet<u32> = HashSet::new();
     let mut preserve_mark = false;
 
     for (line_no, raw_line) in text.lines().enumerate() {
@@ -239,11 +240,24 @@ pub fn parse_config_str(text: &str) -> Result<LoadedConfig, String> {
                 let dev = parts[2].to_string();
                 let weight = parts[3].parse::<u32>().unwrap_or(1).clamp(1, 100);
                 let metric = parts[4].parse::<u32>().unwrap_or(10 + slot * 10);
-                let table_id = parts[5]
+                let req_table_id = parts[5]
                     .parse::<u32>()
                     .ok()
                     .filter(|&t| t >= 100 && t <= 65000)
                     .unwrap_or(1000 + slot);
+                let mut table_id = req_table_id;
+                if used_tables.contains(&table_id) {
+                    let mut cand = 1000 + slot;
+                    while used_tables.contains(&cand) && cand < 65000 {
+                        cand += 1;
+                    }
+                    eprintln!(
+                        "campus-mwan: warning: WAN {} ({}) had duplicate table_id {}; reassigned to {}",
+                        name, dev, req_table_id, cand
+                    );
+                    table_id = cand;
+                }
+                used_tables.insert(table_id);
                 let probe_mode = ProbeMode::parse(parts[6]);
                 let targets: Vec<String> = if parts[7] == "-" {
                     Vec::new()
@@ -441,5 +455,26 @@ wan wan2 eth2 1 20 1001 icmp 114.114.114.114 2000 1000 2 2 -
             ));
         }
         assert!(parse_config_str(&text).is_err());
+    }
+
+    #[test]
+    fn deduplicates_conflicting_table_ids_across_multiple_wans() {
+        let sample = "\
+enabled=1
+mode=weighted
+sticky_mode=flow
+wan wan1 eth1 1 10 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
+wan wan2 eth2 1 20 1001 tcp 223.5.5.5:53 2000 1000 3 2 -
+wan wan3 eth3 1 30 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
+wan wan4 eth4 1 40 1000 tcp 223.5.5.5:53 2000 1000 3 2 -
+";
+        let cfg = parse_config_str(sample).expect("parse should succeed");
+        assert_eq!(cfg.wans.len(), 4);
+        assert_eq!(cfg.wans[0].table_id, 1000);
+        assert_eq!(cfg.wans[1].table_id, 1001);
+        assert_eq!(cfg.wans[2].table_id, 1002);
+        assert_eq!(cfg.wans[3].table_id, 1003);
+        assert_eq!(cfg.wans[2].fwmark, 0x0c00_0000);
+        assert_eq!(cfg.wans[3].fwmark, 0x1000_0000);
     }
 }

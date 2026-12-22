@@ -91,6 +91,9 @@ _write_wan_entry() {
 	if [ -z "$gw" ]; then
 		network_get_gateway gw "$cfg" 2>/dev/null || true
 	fi
+	if [ -z "$gw" ]; then
+		gw="$(ip -4 route show dev "$dev" default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
+	fi
 	if ! _is_valid_ipv4 "$gw"; then
 		gw="-"
 	fi

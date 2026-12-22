@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Hotplug iface trigger: immediately re-syncs CampusMWAN gateways/routes via SIGHUP
+# whenever any managed WAN or macvlan (md_*) completes DHCP (ifup/ifupdate/ifdown).
+
+case "$ACTION" in
+	ifup|ifupdate|ifdown) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get campusmwan.main.enabled 2>/dev/null)" = "1" ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+
+if [ -z "$(uci -q get "campusmwan.${INTERFACE}" 2>/dev/null)" ]; then
+	case "$INTERFACE" in
+		md_[wm]*) ;;
+		*) exit 0 ;;
+	esac
+fi
+
+lock /tmp/campusmwan-hotplug.lock
+trap 'lock -u /tmp/campusmwan-hotplug.lock 2>/dev/null || true' EXIT
+
+if [ -x /etc/init.d/campusmwan ]; then
+	/etc/init.d/campusmwan reload >/dev/null 2>&1 || true
+fi
+
+lock -u /tmp/campusmwan-hotplug.lock 2>/dev/null || true

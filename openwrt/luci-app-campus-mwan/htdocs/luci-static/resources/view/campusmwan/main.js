@@ -254,9 +254,15 @@ return view.extend({
 		var mdTopPill = E('span', { 'class': 'cm-pill ok', 'style': 'display:none;' }, [E('span', { 'class': 'cm-dot' }), E('span', {}, '单线多拨')]);
 		var rttPill = E('span', { 'class': 'cm-pill info' }, 'RPC - ms');
 
+		var curStickyMode = (initial && initial.data && initial.data.sticky_mode) ? initial.data.sticky_mode : 'dst';
 		var switchMode = function(mode) {
-			callSetMode(mode, '').then(function(r) {
-				ui.addNotification(null, E('p', r && r.ok ? ('已热切换路由模式 → ' + modeLabel(mode)) : ('模式切换失败' + (r && r.error ? ('：' + r.error) : ''))), r && r.ok ? 'info' : 'error');
+			var nextSticky = '';
+			if (mode === 'weighted' && curStickyMode !== 'flow' && curStickyMode !== 'none') {
+				nextSticky = 'flow';
+			}
+			callSetMode(mode, nextSticky).then(function(r) {
+				var extra = nextSticky ? '（已自动切换 5 元组按流粘滞以支持多线叠加）' : '';
+				ui.addNotification(null, E('p', r && r.ok ? ('已热切换路由模式 → ' + modeLabel(mode) + extra) : ('模式切换失败' + (r && r.error ? ('：' + r.error) : ''))), r && r.ok ? 'info' : 'error');
 				doRefresh();
 			}).catch(function(err) {
 				ui.addNotification(null, E('p', '模式切换调用失败：' + String(err)), 'error');
@@ -310,16 +316,29 @@ return view.extend({
 			statusPill.className = 'cm-pill ' + (d.running ? 'ok' : 'warn');
 			statusPill.lastChild.textContent = d.running ? ('eBPF 在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 			modePill.textContent = '模式: ' + modeLabel(d.mode);
-			stickyPill.textContent = '粘滞: ' + (d.sticky_mode || 'dst') + ' (' + (d.sticky_timeout_s || 600) + 's)';
+			curStickyMode = d.sticky_mode || 'dst';
+			stickyPill.textContent = '粘滞: ' + curStickyMode + ' (' + (d.sticky_timeout_s || 600) + 's)';
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
 
 			kHealth.v.textContent = (g.healthy_wans || 0) + ' / ' + (g.configured_wans || 0);
 			kHealth.r.textContent = (g.no_wan_up || 0) > 0 ? ('无可用出口 ' + fmtNum(g.no_wan_up)) : '链路健康';
 			kHealth.s.textContent = '本地/内网直通绕过 ' + fmtNum(g.bypassed_local) + ' 包';
 
-			kRate.v.textContent = fmtRate(g.total_bps);
-			kRate.r.textContent = fmtNum(g.total_pps) + ' pps';
-			kRate.s.textContent = '累计 ' + fmtBytes(g.total_bytes) + ' (' + fmtNum(g.total_pkts) + ' 包)';
+			var hasDevStats = wans.some(function(w) { return w.dev_rx_bytes !== undefined; });
+			var totDevRx = 0, totDevTx = 0;
+			wans.forEach(function(w) {
+				totDevRx += Number(w.dev_rx_bytes) || 0;
+				totDevTx += Number(w.dev_tx_bytes) || 0;
+			});
+			if (hasDevStats) {
+				kRate.v.textContent = '↓ ' + fmtRate(g.total_dev_rx_bps);
+				kRate.r.textContent = '↑ ' + fmtRate(g.total_dev_tx_bps) + ' · ' + fmtNum(g.total_pps) + ' pps';
+				kRate.s.textContent = '网卡实测 ↓ ' + fmtBytes(totDevRx) + ' / ↑ ' + fmtBytes(totDevTx) + ' · eBPF ' + fmtBytes(g.total_bytes);
+			} else {
+				kRate.v.textContent = fmtRate(g.total_bps);
+				kRate.r.textContent = fmtNum(g.total_pps) + ' pps';
+				kRate.s.textContent = '累计 ' + fmtBytes(g.total_bytes) + ' (' + fmtNum(g.total_pkts) + ' 包)';
+			}
 
 			var sHit = Number(g.sticky_hits) || 0, sMiss = Number(g.sticky_misses) || 0;
 			var sTot = sHit + sMiss;
@@ -333,6 +352,7 @@ return view.extend({
 			kFailover.s.textContent = '客户端命中 ' + fmtNum(g.client_hits) + ' · LPM 网段命中 ' + fmtNum(g.lpm_hits);
 
 			var totalBytes = Math.max(1, Number(g.total_bytes) || 0);
+			var totalDevRxSafe = Math.max(1, totDevRx);
 			var frag = document.createDocumentFragment();
 			if (!wans.length) {
 				frag.appendChild(E('div', { 'class': 'cm-card', 'style': 'opacity:.7;' },
@@ -341,10 +361,33 @@ return view.extend({
 						: '尚未配置启用的 WAN 接口，请在下方添加并启用。'));
 			} else {
 				wans.forEach(function(w) {
-					var share = Math.min(100, ((Number(w.bytes) || 0) * 100) / totalBytes);
+					var ebpfShare = Math.min(100, ((Number(w.bytes) || 0) * 100) / totalBytes);
+					var devRx = Number(w.dev_rx_bytes) || 0;
+					var devTx = Number(w.dev_tx_bytes) || 0;
+					var useDevBar = (w.dev_rx_bytes !== undefined && totDevRx > 0);
+					var barShare = useDevBar ? Math.min(100, (devRx * 100) / totalDevRxSafe) : ebpfShare;
 					var pill = w.up
 						? E('span', { 'class': 'cm-pill ok' }, [E('span', { 'class': 'cm-dot' }), 'ONLINE'])
 						: E('span', { 'class': 'cm-pill down' }, [E('span', { 'class': 'cm-dot' }), 'DOWN']);
+					var rateLine = (w.dev_rx_bytes !== undefined)
+						? ('↓ ' + fmtRate(w.dev_rx_bps) + ' · ↑ ' + fmtRate(w.dev_tx_bps))
+						: (fmtRate(w.bps) + ' · ' + fmtNum(w.pps) + ' pps');
+					var metaItems = [
+						E('div', {}, 'RTT: ' + (Number(w.rtt_ms) || 0).toFixed(1) + ' ms'),
+						E('div', {}, '丢包: ' + (Number(w.loss_pct) || 0).toFixed(1) + '% (' + (w.probe_mode || '-') + ')'),
+						E('div', {}, '权重/跃点: ' + w.weight + ' / ' + w.metric),
+						E('div', {}, '路由表/标记: T' + w.table_id + ' · ' + w.fwmark),
+						E('div', {}, '网关: ' + (w.gateway || '自动'))
+					];
+					if (w.dev_rx_bytes !== undefined) {
+						metaItems.push(E('div', {}, '实测下行: ' + fmtBytes(devRx) + ' (' + barShare.toFixed(0) + '%)'));
+						metaItems.push(E('div', {}, '实测上行: ' + fmtBytes(devTx)));
+						metaItems.push(E('div', {}, 'eBPF 选路: ' + fmtBytes(w.bytes) + ' (' + ebpfShare.toFixed(0) + '%)'));
+					} else {
+						metaItems.push(E('div', {}, '累计: ' + fmtBytes(w.bytes) + ' (' + ebpfShare.toFixed(0) + '%)'));
+					}
+					metaItems.push(E('div', {}, '粘滞命中: ' + fmtNum(w.sticky_hits)));
+					metaItems.push(E('div', {}, '切入次数: ' + fmtNum(w.failover_reroutes)));
 					frag.appendChild(E('div', { 'class': 'cm-card' }, [
 						E('div', { 'class': 'cm-wan-hd' }, [
 							E('div', {}, [
@@ -353,19 +396,9 @@ return view.extend({
 							]),
 							pill
 						]),
-						E('div', { 'class': 'cm-mono', 'style': 'font-size:18px;font-weight:700;color:#3b82f6;' },
-							fmtRate(w.bps) + ' · ' + fmtNum(w.pps) + ' pps'),
-						E('div', { 'class': 'cm-bar-track' }, E('div', { 'class': 'cm-bar-fill', 'style': 'width:' + share.toFixed(1) + '%' })),
-						E('div', { 'class': 'cm-wan-meta cm-mono' }, [
-							E('div', {}, 'RTT: ' + (Number(w.rtt_ms) || 0).toFixed(1) + ' ms'),
-							E('div', {}, '丢包: ' + (Number(w.loss_pct) || 0).toFixed(1) + '% (' + (w.probe_mode || '-') + ')'),
-							E('div', {}, '权重/跃点: ' + w.weight + ' / ' + w.metric),
-							E('div', {}, '路由表/标记: T' + w.table_id + ' · ' + w.fwmark),
-							E('div', {}, '网关: ' + (w.gateway || '自动')),
-							E('div', {}, '累计: ' + fmtBytes(w.bytes) + ' (' + share.toFixed(0) + '%)'),
-							E('div', {}, '粘滞命中: ' + fmtNum(w.sticky_hits)),
-							E('div', {}, '切入次数: ' + fmtNum(w.failover_reroutes))
-						])
+						E('div', { 'class': 'cm-mono', 'style': 'font-size:17px;font-weight:700;color:#3b82f6;' }, rateLine),
+						E('div', { 'class': 'cm-bar-track' }, E('div', { 'class': 'cm-bar-fill', 'style': 'width:' + barShare.toFixed(1) + '%' })),
+						E('div', { 'class': 'cm-wan-meta cm-mono' }, metaItems)
 					]));
 				});
 			}
@@ -783,8 +816,9 @@ return view.extend({
 						mdSaveBtn.disabled = false;
 						syncSaveBtnLabel();
 						if (res && res.ok) {
+							var extraCg = res.cg_mode_switched ? '（已自动将 CampusGuard 从双终端分流切为单终端模式，避免冲突锁死 2 线）' : '';
 							var msg = res.enabled
-								? ('单线多拨已生效：自动创建 ' + (res.line_count || 0) + ' 条虚拟线路，已启动认证并接管 CampusMWAN 负载均衡。')
+								? ('单线多拨已生效：自动创建 ' + (res.line_count || 0) + ' 条虚拟线路，已启动认证并接管 CampusMWAN 负载均衡。' + extraCg)
 								: '已关闭单线多拨并回退为单线模式。';
 							ui.addNotification(null, E('p', msg), 'info');
 						} else {
@@ -977,8 +1011,8 @@ return view.extend({
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Value, 'device', _('Linux 网卡名（留空自动解析）')); o.placeholder = 'eth1 / pppoe-wan';
 		o = s.option(form.Value, 'weight', _('权重')); o.datatype = 'range(1,100)'; o.default = '1';
-		o = s.option(form.Value, 'metric', _('优先级跃点')); o.datatype = 'uinteger'; o.default = '10';
-		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'range(100,65000)'; o.default = '1000';
+		o = s.option(form.Value, 'metric', _('优先级跃点')); o.datatype = 'uinteger'; o.placeholder = '自动递增 (10,20...)';
+		o = s.option(form.Value, 'table_id', _('路由表 ID')); o.datatype = 'range(100,65000)'; o.placeholder = '留空自动分配 (1000+)';
 		o = s.option(form.ListValue, 'probe_mode', _('探测协议'));
 		o.value('tcp', 'TCP');
 		o.value('icmp', 'ICMP');

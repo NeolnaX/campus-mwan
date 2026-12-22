@@ -27,6 +27,7 @@ const methods = {
 					sticky_mode: 'dst',
 					global: {
 						total_pkts: 0, total_bytes: 0, total_bps: 0, total_pps: 0,
+						total_dev_rx_bps: 0, total_dev_tx_bps: 0,
 						bypassed_local: 0, client_hits: 0, lpm_hits: 0,
 						sticky_hits: 0, sticky_misses: 0, failover_reroutes: 0,
 						no_wan_up: 0, healthy_wans: 0, configured_wans: 0

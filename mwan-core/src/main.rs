@@ -154,6 +154,7 @@ fn main() {
     let mut exporter = StatsExporter::new(cfg.wans.len());
 
     let stats_interval = Duration::from_millis(cli.stats_interval_ms);
+    let route_fast_interval = Duration::from_secs(2);
     let route_refresh_interval = Duration::from_secs(15);
     let mut last_stats_write = Instant::now() - stats_interval;
     let mut last_route_sync = Instant::now();
@@ -246,7 +247,12 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
 
-        if cfg.manage_routes && last_route_sync.elapsed() >= route_refresh_interval {
+        let cur_route_interval = if route_mgr.has_unresolved_gateway(&cfg.wans) {
+            route_fast_interval
+        } else {
+            route_refresh_interval
+        };
+        if cfg.manage_routes && last_route_sync.elapsed() >= cur_route_interval {
             route_mgr.sync_routes(&cfg.wans, cfg.manage_routes);
             last_route_sync = Instant::now();
         }
