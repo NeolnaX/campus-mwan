@@ -21,7 +21,12 @@ var callMdStatus = rpc.declare({
 var callMdSaveApply = rpc.declare({
 	object: 'luci.multidial',
 	method: 'save_and_apply',
-	params: [ 'enabled', 'mode', 'parent_iface', 'balance_mode', 'sticky_mode', 'tabs' ],
+	params: [
+		'enabled', 'auth_proto', 'mode', 'dhcp_count', 'parent_iface',
+		'mac_oui_mode', 'balance_mode', 'sticky_mode',
+		'wl_preset', 'wl_login_url', 'wl_post_data', 'wl_check_url', 'wl_srun_ac_id',
+		'tabs'
+	],
 	expect: {}
 });
 
@@ -419,11 +424,20 @@ return view.extend({
 		if (hasMd) {
 			mdState = {
 				enabled: !!mdInit.enabled,
+				auth_proto: (mdInit.auth_proto === 'weblogin' || mdInit.auth_proto === 'dhcp_only') ? mdInit.auth_proto : 'esurfing',
 				mode: (mdInit.mode === 'wired' || mdInit.mode === 'wireless') ? mdInit.mode : 'both',
+				dhcp_count: Math.min(10, Math.max(2, Number(mdInit.dhcp_count) || 2)),
 				parent_iface: mdInit.parent_iface || 'wan',
 				parent_dev: mdInit.parent_dev || 'eth1',
+				mac_oui_mode: (mdInit.mac_oui_mode === 'local') ? 'local' : 'vendor',
 				balance_mode: mdInit.balance_mode || 'weighted',
 				sticky_mode: mdInit.sticky_mode || 'flow',
+				wl_preset: mdInit.wl_preset || 'srun4k',
+				wl_login_url: mdInit.wl_login_url || '',
+				wl_post_data: mdInit.wl_post_data || '',
+				wl_check_url: mdInit.wl_check_url || 'http://connect.rom.miui.com/generate_204',
+				wl_srun_ac_id: mdInit.wl_srun_ac_id || '1',
+				dhcp_lines: Array.isArray(mdInit.dhcp_lines) ? mdInit.dhcp_lines : [],
 				summary: mdInit.summary || { total_lines: 0, ip_ready: 0, auth_running: 0, mwan_online: 0 },
 				tabs: {
 					both: normalizeMdRows(mdInit.tabs && mdInit.tabs.both),
@@ -483,8 +497,73 @@ return view.extend({
 				E('option', { 'value': 'src', 'selected': mdState.sticky_mode === 'src' ? 'selected' : null }, '按终端源IP')
 			]);
 
+			var mdProtoSel = E('select', {
+				'class': 'cbi-input-select',
+				'style': 'height:30px;font-size:12.5px;',
+				'change': function(ev) {
+					mdState.auth_proto = ev.target.value;
+					syncProtoView();
+				}
+			}, [
+				E('option', { 'value': 'esurfing', 'selected': mdState.auth_proto === 'esurfing' ? 'selected' : null }, '广东天翼 (ESurfingClient)'),
+				E('option', { 'value': 'weblogin', 'selected': mdState.auth_proto === 'weblogin' ? 'selected' : null }, '网页认证 (深澜 Srun4K / 锐捷 / Dr.COM)'),
+				E('option', { 'value': 'dhcp_only', 'selected': mdState.auth_proto === 'dhcp_only' ? 'selected' : null }, '纯 DHCP 免认证多拨')
+			]);
+
+			var mdOuiSel = E('select', {
+				'class': 'cbi-input-select',
+				'change': function(ev) { mdState.mac_oui_mode = ev.target.value; }
+			}, [
+				E('option', { 'value': 'vendor', 'selected': mdState.mac_oui_mode === 'vendor' ? 'selected' : null }, '真实大厂网卡 OUI（推荐，抗交换机检测）'),
+				E('option', { 'value': 'local', 'selected': mdState.mac_oui_mode === 'local' ? 'selected' : null }, '传统本地管理 MAC (02:xx)')
+			]);
+
+			var mdWlPresetSel = E('select', {
+				'class': 'cbi-input-select',
+				'change': function(ev) { mdState.wl_preset = ev.target.value; }
+			}, [
+				E('option', { 'value': 'srun4k', 'selected': mdState.wl_preset === 'srun4k' ? 'selected' : null }, '深澜 Srun 4000/4K'),
+				E('option', { 'value': 'ruijie_eportal', 'selected': mdState.wl_preset === 'ruijie_eportal' ? 'selected' : null }, '锐捷 ePortal'),
+				E('option', { 'value': 'drcom_web', 'selected': mdState.wl_preset === 'drcom_web' ? 'selected' : null }, 'Dr.COM 网页版'),
+				E('option', { 'value': 'srun', 'selected': mdState.wl_preset === 'srun' ? 'selected' : null }, '深澜 Srun 3000'),
+				E('option', { 'value': 'wispr', 'selected': mdState.wl_preset === 'wispr' ? 'selected' : null }, 'WISPr XML'),
+				E('option', { 'value': 'generic_get', 'selected': mdState.wl_preset === 'generic_get' ? 'selected' : null }, '通用 HTTP GET'),
+				E('option', { 'value': 'generic_post', 'selected': mdState.wl_preset === 'generic_post' ? 'selected' : null }, '通用 HTTP POST')
+			]);
+			var mdWlUrlInp = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'style': 'min-width:220px;flex:1;',
+				'value': mdState.wl_login_url, 'placeholder': '认证网关 URL（如 http://10.0.0.55，留空走 302 自动识别）',
+				'input': function(ev) { mdState.wl_login_url = ev.target.value; }
+			});
+			var mdWlAcInp = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'style': 'width:62px;',
+				'value': mdState.wl_srun_ac_id, 'placeholder': '1',
+				'input': function(ev) { mdState.wl_srun_ac_id = ev.target.value; }
+			});
+			var mdWlBox = E('div', { 'class': 'cm-md-advbox', 'style': 'display:none;margin-top:10px;' }, [
+				E('label', {}, ['网页协议:', mdWlPresetSel]),
+				E('label', { 'style': 'flex:1;min-width:240px;' }, ['登录地址:', mdWlUrlInp]),
+				E('label', {}, ['ac_id:', mdWlAcInp])
+			]);
+
+			var mdDhcpCntSel = E('select', {
+				'class': 'cbi-input-select', 'style': 'height:30px;font-size:12.5px;',
+				'change': function(ev) { mdState.dhcp_count = Math.min(10, Math.max(2, parseInt(ev.target.value, 10) || 2)); }
+			}, [2, 3, 4, 5, 6, 8, 10].map(function(n) {
+				return E('option', { 'value': String(n), 'selected': mdState.dhcp_count === n ? 'selected' : null }, n + ' 条并发虚拟线');
+			}));
+			var mdDhcpStatusHost = E('div', { 'style': 'margin-top:8px;' });
+			var mdDhcpBox = E('div', { 'class': 'cm-md-advbox', 'style': 'display:none;margin-top:10px;flex-direction:column;align-items:stretch;' }, [
+				E('div', { 'style': 'display:flex;flex-wrap:wrap;align-items:center;gap:12px;' }, [
+					E('label', {}, ['并发线路数:', mdDhcpCntSel]),
+					E('span', { 'style': 'opacity:.75;font-size:12px;' }, '免认证纯 DHCP 多拨：自动创建 N 个带独立大厂 MAC 的 macvlan 接口并接入 CampusMWAN 叠加带宽。')
+				]),
+				mdDhcpStatusHost
+			]);
+
 			var mdAdvBox = E('div', { 'class': 'cm-md-advbox', 'style': 'display:none;' }, [
 				E('label', {}, ['物理父接口:', mdParentInp]),
+				E('label', {}, ['虚拟 MAC:', mdOuiSel]),
 				E('label', {}, ['选路策略:', mdBalSel]),
 				E('label', {}, ['会话粘滞:', mdStickySel]),
 				E('a', {
@@ -626,7 +705,10 @@ return view.extend({
 					if (!cur || !cur.tabs) return;
 					mdState.summary = cur.summary || mdState.summary;
 					mdState.parent_dev = cur.parent_dev || mdState.parent_dev;
+					mdState.dhcp_lines = Array.isArray(cur.dhcp_lines) ? cur.dhcp_lines : [];
 					updateMdSummary();
+					mdDhcpStatusHost.innerHTML = '';
+					mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines));
 					var curRows = cur.tabs[mdActiveTab] || [];
 					for (var i = 0; i < 10; i++) {
 						var lines = (curRows[i] && Array.isArray(curRows[i].lines)) ? curRows[i].lines : [];
@@ -671,10 +753,9 @@ return view.extend({
 						});
 					});
 
-					// Auto-enable if user filled accounts and clicked Save without toggling the checkbox? No, respect checkbox,
-					// but remind cleanly if enabled is checked with 0 complete rows.
-					if (mdState.enabled && !hasAnyInActive) {
-						ui.addNotification(null, E('p', '请至少填写 1 组完整的校园网账号和密码后再启用多拨。'), 'warning');
+					// Auto-enable check: skip empty account validation when pure DHCP mode is chosen
+					if (mdState.enabled && mdState.auth_proto !== 'dhcp_only' && !hasAnyInActive) {
+						ui.addNotification(null, E('p', '请至少填写 1 组完整的校园网账号和密码后再启用多拨（若无需认证请切换为「纯 DHCP 免认证多拨」）。'), 'warning');
 						return;
 					}
 
@@ -684,10 +765,18 @@ return view.extend({
 
 					callMdSaveApply(
 						mdState.enabled,
+						mdState.auth_proto || 'esurfing',
 						mdActiveTab,
+						mdState.dhcp_count || 2,
 						mdState.parent_iface || 'wan',
+						mdState.mac_oui_mode || 'vendor',
 						mdState.balance_mode || 'weighted',
 						mdState.sticky_mode || 'flow',
+						mdState.wl_preset || 'srun4k',
+						mdState.wl_login_url || '',
+						mdState.wl_post_data || '',
+						mdState.wl_check_url || 'http://connect.rom.miui.com/generate_204',
+						mdState.wl_srun_ac_id || '1',
 						payloadTabs
 					).then(function(res) {
 						self._mdSaving = false;
@@ -712,19 +801,7 @@ return view.extend({
 				}
 			}, '保存并应用多拨');
 
-			mdPanel = E('div', { 'class': 'cm-card', 'style': 'margin-bottom:14px;' }, [
-				E('div', { 'class': 'cm-md-top' }, [
-					E('div', {}, [
-						E('label', { 'class': 'cm-md-check' }, [
-							mdEnCb,
-							E('strong', {}, '启用单线多拨负载均衡（全自动托管）')
-						]),
-						E('p', { 'class': 'cm-md-sub' }, '只需填写账号密码并保存：系统自动创建 macvlan 虚拟网口、自动运行广东天翼认证并自动接管上方 eBPF 负载均衡，无需再手动配置其他页面。')
-					]),
-					mdAdvBtn
-				]),
-				mdAdvBox,
-				mdSummaryEl,
+			var mdAcctSection = E('div', {}, [
 				mdTabBar,
 				mdHintEl,
 				E('div', { 'class': 'cm-md-tblwrap' }, [
@@ -740,7 +817,37 @@ return view.extend({
 							mdTbody
 						])
 					])
+				])
+			]);
+
+			var syncProtoView = function() {
+				var p = mdState.auth_proto;
+				mdWlBox.style.display = (p === 'weblogin') ? '' : 'none';
+				mdDhcpBox.style.display = (p === 'dhcp_only') ? '' : 'none';
+				mdAcctSection.style.display = (p === 'dhcp_only') ? 'none' : '';
+				mdAddBtn.style.display = (p === 'dhcp_only' || mdVisible[mdActiveTab] >= 10) ? 'none' : '';
+			};
+
+			mdPanel = E('div', { 'class': 'cm-card', 'style': 'margin-bottom:14px;' }, [
+				E('div', { 'class': 'cm-md-top' }, [
+					E('div', {}, [
+						E('label', { 'class': 'cm-md-check' }, [
+							mdEnCb,
+							E('strong', {}, '启用单线多拨负载均衡（全自动托管）')
+						]),
+						E('p', { 'class': 'cm-md-sub' }, '支持广东天翼 / 深澜 Srun4K / 锐捷 ePortal / Dr.COM / 纯 DHCP 多拨：填完保存即自动建带大厂 OUI 的 macvlan 虚拟网口、独立认证并接管上方 eBPF 负载均衡。')
+					]),
+					E('div', { 'class': 'cm-ctrls' }, [
+						E('span', { 'style': 'font-size:12px;opacity:.75;' }, '多拨协议:'),
+						mdProtoSel,
+						mdAdvBtn
+					])
 				]),
+				mdWlBox,
+				mdDhcpBox,
+				mdAdvBox,
+				mdSummaryEl,
+				mdAcctSection,
 				E('div', { 'class': 'cm-md-foot' }, [
 					E('div', { 'class': 'cm-md-foot-g' }, [
 						mdAddBtn,
@@ -784,6 +891,9 @@ return view.extend({
 			syncSaveBtnLabel();
 			updateMdSummary();
 			renderMdTable();
+			syncProtoView();
+			mdDhcpStatusHost.innerHTML = '';
+			mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines));
 		}
 
 		var doRefresh = function() {
