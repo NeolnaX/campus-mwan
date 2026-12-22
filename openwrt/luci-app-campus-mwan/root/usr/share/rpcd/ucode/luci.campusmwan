@@ -61,7 +61,10 @@ const methods = {
 				u.set('campusmwan', 'main', 'sticky_mode', sticky);
 			u.commit('campusmwan');
 			system('/etc/init.d/campusmwan reload >/dev/null 2>&1');
-			return { ok: true, mode, sticky_mode: sticky || undefined };
+			const res = { ok: true, mode };
+			if (sticky)
+				res.sticky_mode = sticky;
+			return res;
 		}
 	},
 

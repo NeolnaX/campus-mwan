@@ -251,8 +251,10 @@ return view.extend({
 
 		var switchMode = function(mode) {
 			callSetMode(mode, '').then(function(r) {
-				ui.addNotification(null, E('p', r && r.ok ? ('已热切换路由模式 → ' + modeLabel(mode)) : '模式切换失败'), r && r.ok ? 'info' : 'error');
+				ui.addNotification(null, E('p', r && r.ok ? ('已热切换路由模式 → ' + modeLabel(mode)) : ('模式切换失败' + (r && r.error ? ('：' + r.error) : ''))), r && r.ok ? 'info' : 'error');
 				doRefresh();
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', '模式切换调用失败：' + String(err)), 'error');
 			});
 		};
 
