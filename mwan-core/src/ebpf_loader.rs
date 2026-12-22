@@ -8,7 +8,8 @@ use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{Ebpf, EbpfLoader};
 use mwan_common::{
     compute_wan_schedule, ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry,
-    WanCounters, WanSchedule, WanState, MAX_WANS,
+    WanCounters, WanSchedule, WanState, CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES,
+    MAX_WANS,
 };
 
 use crate::config::LoadedConfig;
@@ -162,7 +163,7 @@ impl MwanEbpfEngine {
             self.active_lpm_keys = new_keys;
         }
 
-        // 4. Update GLOBAL_CFG
+        // 4. Update GLOBAL_CFG (stamp rule-presence bits so eBPF skips empty maps on hot path)
         {
             let mut gmap: Array<_, GlobalConfig> = self
                 .bpf
@@ -170,7 +171,15 @@ impl MwanEbpfEngine {
                 .ok_or_else(|| "GLOBAL_CFG map missing".to_string())?
                 .try_into()
                 .map_err(|e| format!("GLOBAL_CFG cast failed: {e}"))?;
-            gmap.set(0, cfg.global, 0)
+            let mut gcfg = cfg.global;
+            gcfg.flags &= !(CFG_FLAG_HAS_CLIENT_RULES | CFG_FLAG_HAS_LPM_RULES);
+            if !cfg.client_rules.is_empty() {
+                gcfg.flags |= CFG_FLAG_HAS_CLIENT_RULES;
+            }
+            if !cfg.lpm_rules.is_empty() {
+                gcfg.flags |= CFG_FLAG_HAS_LPM_RULES;
+            }
+            gmap.set(0, gcfg, 0)
                 .map_err(|e| format!("GLOBAL_CFG set failed: {e}"))?;
         }
 

@@ -9,9 +9,10 @@ use aya_ebpf::{
 };
 use mwan_common::{
     ipv4_to_lpm_key, GlobalConfig, GlobalCounters, PolicyRule, StickyEntry, WanCounters,
-    WanSchedule, WanState, CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_LOWEST_RTT, MODE_WEIGHTED,
-    MWAN_MARK_MASK, RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST, STICKY_FLOW as STICKY_MODE_FLOW,
-    STICKY_NONE, STICKY_SRC, WEIGHT_TABLE_LEN,
+    WanSchedule, WanState, CFG_FLAG_HAS_CLIENT_RULES, CFG_FLAG_HAS_LPM_RULES,
+    CFG_FLAG_PRESERVE_MARK, MAX_WANS, MODE_LOWEST_RTT, MODE_WEIGHTED, MWAN_MARK_MASK,
+    RULE_ACTION_MODE, RULE_ACTION_PIN, STICKY_DST, STICKY_FLOW as STICKY_MODE_FLOW, STICKY_NONE,
+    STICKY_SRC, WEIGHT_TABLE_LEN,
 };
 
 // Return TC_ACT_UNSPEC (-1) so downstream clsact classifiers on br-lan
@@ -300,18 +301,35 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut hdr = [0u8; 34];
-    if unsafe {
-        bpf_skb_load_bytes(
-            ctx.skb.skb as *const _,
-            0,
-            hdr.as_mut_ptr() as *mut _,
-            34,
-        )
-    } < 0
-    {
-        return TC_ACT_OK;
-    }
+    let pkt_len = ctx.len() as u64;
+    let mut hdr = [0u8; 38];
+    let loaded_l4 = if pkt_len >= 38 {
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                0,
+                hdr.as_mut_ptr() as *mut _,
+                38,
+            )
+        } < 0
+        {
+            return TC_ACT_OK;
+        }
+        true
+    } else {
+        if unsafe {
+            bpf_skb_load_bytes(
+                ctx.skb.skb as *const _,
+                0,
+                hdr.as_mut_ptr() as *mut _,
+                34,
+            )
+        } < 0
+        {
+            return TC_ACT_OK;
+        }
+        false
+    };
     if read_be16(&hdr, 12) != ETH_P_IP {
         return TC_ACT_OK;
     }
@@ -351,42 +369,47 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut ports = [0u8; 4];
     let sport_dport: u32 = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        let l4_off = (ETH_HDR_LEN + ihl) as u32;
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                l4_off,
-                ports.as_mut_ptr() as *mut _,
-                4,
-            )
-        } == 0
-        {
-            read_be32(&ports, 0)
+        if loaded_l4 && ihl == 20 {
+            read_be32(&hdr, 34)
         } else {
-            0
+            let mut ports = [0u8; 4];
+            let l4_off = (ETH_HDR_LEN + ihl) as u32;
+            if unsafe {
+                bpf_skb_load_bytes(
+                    ctx.skb.skb as *const _,
+                    l4_off,
+                    ports.as_mut_ptr() as *mut _,
+                    4,
+                )
+            } == 0
+            {
+                read_be32(&ports, 0)
+            } else {
+                0
+            }
         }
     } else {
         0
     };
 
-    let pkt_len = ctx.len() as u64;
     let mut chosen_wan: i32 = -1;
     let mut eff_mode = default_mode;
     let mut sticky_flags: u32 = 0;
 
-    // 1. Per-client LAN IP policy override (highest priority)
+    // 1. Per-client LAN IP policy override (skipped when no client rules configured)
     let mut rule = PolicyRule::default();
-    if let Some(cp) = CLIENT_POLICY.get_ptr(&src_ip) {
-        rule = unsafe { *cp };
-        if rule.action != 0 {
-            unsafe { (*gs_ptr).client_hits += 1 };
+    if (flags & CFG_FLAG_HAS_CLIENT_RULES) != 0 {
+        if let Some(cp) = CLIENT_POLICY.get_ptr(&src_ip) {
+            rule = unsafe { *cp };
+            if rule.action != 0 {
+                unsafe { (*gs_ptr).client_hits += 1 };
+            }
         }
     }
 
-    // 2. Destination CIDR LPM policy (if no client rule matched)
-    if rule.action == 0 {
+    // 2. Destination CIDR LPM policy (skipped when no LPM rules configured)
+    if rule.action == 0 && (flags & CFG_FLAG_HAS_LPM_RULES) != 0 {
         rule = lookup_lpm_rule(dst_ip);
         if rule.action != 0 {
             unsafe { (*gs_ptr).lpm_hits += 1 };

@@ -27,6 +27,8 @@ pub const RULE_ACTION_MODE: u32 = 2;
 
 /// GlobalConfig flag bits.
 pub const CFG_FLAG_PRESERVE_MARK: u32 = 1 << 0;
+pub const CFG_FLAG_HAS_CLIENT_RULES: u32 = 1 << 1;
+pub const CFG_FLAG_HAS_LPM_RULES: u32 = 1 << 2;
 
 /// Returns the canonical fwmark value for WAN slot `0..MAX_WANS`.
 #[inline(always)]
