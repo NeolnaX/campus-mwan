@@ -24,6 +24,7 @@ const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
+#[allow(dead_code)]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct MwanScratch {
@@ -82,39 +83,19 @@ fn is_local_or_multicast(ip_host: u32) -> bool {
     b0 == 0 || b0 == 127 || b0 >= 224 || ip_host == 0xFFFF_FFFF
 }
 
-#[inline(never)]
-fn hash_scratch_bytes(len: u32) -> u32 {
-    let Some(sc_ptr) = SCRATCH.get_ptr(0) else {
-        return 1;
-    };
-    let max_len = if len > 13 { 13usize } else { len as usize };
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0usize;
-    while i < 13 {
-        if i >= max_len {
-            break;
-        }
-        let b = unsafe { core::ptr::read_volatile(&(*sc_ptr).key_buf[i]) };
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    // Murmur3 fmix32 avalanche finalizer: FNV-1a alone preserves bit-0 parity
-    // because its prime (0x01000193) is odd, which with Linux >=5.19 even-step
-    // ephemeral ports locks `hash & 1` and starves half of all even-count WANs.
+#[inline(always)]
+fn fmix32(mut h: u32) -> u32 {
     h ^= h >> 16;
     h = h.wrapping_mul(0x85eb_ca6b);
     h ^= h >> 13;
     h = h.wrapping_mul(0xc2b2_ae35);
     h ^= h >> 16;
-    if h == 0 {
-        1
-    } else {
-        h
-    }
+    h
 }
 
-#[inline(never)]
+/// Pure-register Murmur3 fmix32 sticky key hash (zero SCRATCH map lookups, zero memory ops,
+/// full bit-0..31 avalanche even under Linux >=5.19 even-step ephemeral ports).
+#[inline(always)]
 fn compute_sticky_hash(
     sticky_mode: u32,
     proto: u8,
@@ -122,33 +103,19 @@ fn compute_sticky_hash(
     dst_ip: u32,
     sport_dport: u32,
 ) -> u32 {
-    let Some(sc_ptr) = SCRATCH.get_ptr_mut(0) else {
-        return 1;
-    };
-    unsafe {
-        let buf = &mut (*sc_ptr).key_buf;
-        buf[0] = (src_ip >> 24) as u8;
-        buf[1] = (src_ip >> 16) as u8;
-        buf[2] = (src_ip >> 8) as u8;
-        buf[3] = src_ip as u8;
-        buf[4] = (dst_ip >> 24) as u8;
-        buf[5] = (dst_ip >> 16) as u8;
-        buf[6] = (dst_ip >> 8) as u8;
-        buf[7] = dst_ip as u8;
-        buf[8] = proto;
-        buf[9] = (sport_dport >> 24) as u8;
-        buf[10] = (sport_dport >> 16) as u8;
-        buf[11] = (sport_dport >> 8) as u8;
-        buf[12] = sport_dport as u8;
+    let mut h = src_ip ^ 0x9e37_79b9;
+    if sticky_mode != STICKY_SRC {
+        h = fmix32(h) ^ dst_ip;
+        if sticky_mode != STICKY_DST {
+            h = fmix32(h ^ (proto as u32)) ^ sport_dport;
+        }
     }
-    let len = if sticky_mode == STICKY_SRC {
-        4
-    } else if sticky_mode == STICKY_DST {
-        8
+    let out = fmix32(h);
+    if out == 0 {
+        1
     } else {
-        13
-    };
-    hash_scratch_bytes(len)
+        out
+    }
 }
 
 #[inline(never)]
@@ -302,38 +269,68 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     }
 
     let pkt_len = ctx.len() as u64;
-    let mut hdr = [0u8; 38];
-    let loaded_l4 = if pkt_len >= 38 {
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                0,
-                hdr.as_mut_ptr() as *mut _,
-                38,
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+
+    let (eth_proto, ver_ihl, frag_flags, proto, src_ip, dst_ip, fast_ports, have_fast_ports) =
+        if data + 38 <= data_end {
+            // Zero-copy direct packet access (99.9% of linear skbs): zero helper calls, zero memcpy
+            let p = data as *const u8;
+            unsafe {
+                (
+                    u16::from_be_bytes([*p.add(12), *p.add(13)]),
+                    *p.add(ETH_HDR_LEN),
+                    u16::from_be_bytes([*p.add(ETH_HDR_LEN + 6), *p.add(ETH_HDR_LEN + 7)]),
+                    *p.add(ETH_HDR_LEN + 9),
+                    u32::from_be_bytes([
+                        *p.add(ETH_HDR_LEN + 12),
+                        *p.add(ETH_HDR_LEN + 13),
+                        *p.add(ETH_HDR_LEN + 14),
+                        *p.add(ETH_HDR_LEN + 15),
+                    ]),
+                    u32::from_be_bytes([
+                        *p.add(ETH_HDR_LEN + 16),
+                        *p.add(ETH_HDR_LEN + 17),
+                        *p.add(ETH_HDR_LEN + 18),
+                        *p.add(ETH_HDR_LEN + 19),
+                    ]),
+                    u32::from_be_bytes([*p.add(34), *p.add(35), *p.add(36), *p.add(37)]),
+                    true,
+                )
+            }
+        } else {
+            let mut hdr = [0u8; 38];
+            let loaded_l4 = if pkt_len >= 38 {
+                if unsafe {
+                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 38)
+                } < 0
+                {
+                    return TC_ACT_OK;
+                }
+                true
+            } else {
+                if unsafe {
+                    bpf_skb_load_bytes(ctx.skb.skb as *const _, 0, hdr.as_mut_ptr() as *mut _, 34)
+                } < 0
+                {
+                    return TC_ACT_OK;
+                }
+                false
+            };
+            (
+                read_be16(&hdr, 12),
+                hdr[ETH_HDR_LEN],
+                read_be16(&hdr, ETH_HDR_LEN + 6),
+                hdr[ETH_HDR_LEN + 9],
+                read_be32(&hdr, ETH_HDR_LEN + 12),
+                read_be32(&hdr, ETH_HDR_LEN + 16),
+                if loaded_l4 { read_be32(&hdr, 34) } else { 0 },
+                loaded_l4,
             )
-        } < 0
-        {
-            return TC_ACT_OK;
-        }
-        true
-    } else {
-        if unsafe {
-            bpf_skb_load_bytes(
-                ctx.skb.skb as *const _,
-                0,
-                hdr.as_mut_ptr() as *mut _,
-                34,
-            )
-        } < 0
-        {
-            return TC_ACT_OK;
-        }
-        false
-    };
-    if read_be16(&hdr, 12) != ETH_P_IP {
+        };
+    if eth_proto != ETH_P_IP {
         return TC_ACT_OK;
     }
-    let ver_ihl = hdr[ETH_HDR_LEN];
     if (ver_ihl >> 4) != 4 {
         return TC_ACT_OK;
     }
@@ -342,11 +339,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    let frag_flags = read_be16(&hdr, ETH_HDR_LEN + 6);
     let is_non_initial_frag = (frag_flags & 0x1fff) != 0;
-    let proto = hdr[ETH_HDR_LEN + 9];
-    let src_ip = read_be32(&hdr, ETH_HDR_LEN + 12);
-    let dst_ip = read_be32(&hdr, ETH_HDR_LEN + 16);
 
     let Some(gs_ptr) = GLOBAL_STATS.get_ptr_mut(0) else {
         return TC_ACT_OK;
@@ -370,8 +363,8 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
     }
 
     let sport_dport: u32 = if !is_non_initial_frag && (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
-        if loaded_l4 && ihl == 20 {
-            read_be32(&hdr, 34)
+        if have_fast_ports && ihl == 20 {
+            fast_ports
         } else {
             let mut ports = [0u8; 4];
             let l4_off = (ETH_HDR_LEN + ihl) as u32;
