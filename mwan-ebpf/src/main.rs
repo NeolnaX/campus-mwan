@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    helpers::{bpf_ktime_get_ns, bpf_skb_load_bytes},
+    helpers::{bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_skb_load_bytes},
     macros::{classifier, map},
     maps::{lpm_trie::Key, Array, HashMap, LpmTrie, LruHashMap, PerCpuArray},
     programs::TcContext,
@@ -94,6 +94,14 @@ fn hash_scratch_bytes(len: u32) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
         i += 1;
     }
+    // Murmur3 fmix32 avalanche finalizer: FNV-1a alone preserves bit-0 parity
+    // because its prime (0x01000193) is odd, which with Linux >=5.19 even-step
+    // ephemeral ports locks `hash & 1` and starves half of all even-count WANs.
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
     if h == 0 {
         1
     } else {
@@ -191,6 +199,7 @@ fn sticky_lookup_or_update(
     now: u64,
     timeout_ns: u64,
     mode_and_count: u64,
+    rr_seed: u32,
 ) -> u64 {
     // Packed return: low 32 bits = chosen_wan (i32 as u32), high 32 bits = flags (1=hit, 2=failover).
     let eff_mode = (mode_and_count >> 32) as u32;
@@ -206,7 +215,7 @@ fn sticky_lookup_or_update(
                 return (1u64 << 32) | (prev_wan as u64);
             }
             // Previous sticky WAN went DOWN: immediately re-elect a healthy WAN.
-            let next_wan = select_wan_from_map(eff_mode, sticky_key, wan_count);
+            let next_wan = select_wan_from_map(eff_mode, rr_seed, wan_count);
             if next_wan >= 0 {
                 let fwmark = match WAN_TABLE.get_ptr(next_wan as u32) {
                     Some(w) => unsafe { (*w).fwmark },
@@ -222,7 +231,7 @@ fn sticky_lookup_or_update(
         }
     }
 
-    let chosen = select_wan_from_map(eff_mode, sticky_key, wan_count);
+    let chosen = select_wan_from_map(eff_mode, rr_seed, wan_count);
     if chosen >= 0 {
         let fwmark = match WAN_TABLE.get_ptr(chosen as u32) {
             Some(w) => unsafe { (*w).fwmark },
@@ -386,7 +395,16 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
             let now = unsafe { bpf_ktime_get_ns() };
             let timeout_ns = (sticky_timeout_s as u64).saturating_mul(1_000_000_000);
             let mode_and_count = ((eff_mode as u64) << 32) | (wan_count as u64);
-            let packed = sticky_lookup_or_update(sticky_key, now, timeout_ns, mode_and_count);
+            // Smooth weighted round-robin for new flows in weighted mode so even small
+            // concurrency (e.g. 4-16 parallel flows) spreads evenly across all healthy WANs.
+            let rr_seed = if eff_mode == MODE_WEIGHTED {
+                let misses = unsafe { (*gs_ptr).sticky_misses } as u32;
+                misses.wrapping_add(unsafe { bpf_get_smp_processor_id() })
+            } else {
+                sticky_key
+            };
+            let packed =
+                sticky_lookup_or_update(sticky_key, now, timeout_ns, mode_and_count, rr_seed);
             let w = (packed as u32) as i32;
             let sf = (packed >> 32) as u32;
             chosen_wan = w;

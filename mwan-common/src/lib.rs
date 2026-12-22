@@ -347,25 +347,34 @@ pub fn compute_wan_schedule(wans: &[WanState; MAX_WANS], wan_count: u32) -> WanS
         assigned += 1;
     }
 
-    // Interleave entries cleanly (stride fill) so adjacent hashes spread evenly across WANs
-    let mut pos = 0usize;
+    // Smooth Weighted Round-Robin (Nginx SWRR) over the target slot counts so every
+    // contiguous window of `weighted_ring` matches the configured weight ratio.
+    let mut cur_w = [0i64; MAX_WANS];
     let mut rem_counts = counts;
+    let total_slots = WEIGHT_TABLE_LEN as i64;
+    let mut pos = 0usize;
     while pos < WEIGHT_TABLE_LEN {
-        let mut progressed = false;
+        let mut best_i: Option<usize> = None;
+        let mut best_w: i64 = i64::MIN;
         i = 0;
-        while i < limit && pos < WEIGHT_TABLE_LEN {
+        while i < limit {
             if rem_counts[i] > 0 {
-                sched.weighted_ring[pos] = i as u8;
-                rem_counts[i] -= 1;
-                pos += 1;
-                progressed = true;
+                cur_w[i] += counts[i] as i64;
+                if cur_w[i] > best_w {
+                    best_w = cur_w[i];
+                    best_i = Some(i);
+                }
             }
             i += 1;
         }
-        if !progressed {
+        if let Some(chosen) = best_i {
+            sched.weighted_ring[pos] = chosen as u8;
+            rem_counts[chosen] -= 1;
+            cur_w[chosen] -= total_slots;
+        } else {
             sched.weighted_ring[pos] = first_healthy as u8;
-            pos += 1;
         }
+        pos += 1;
     }
 
     sched.weighted_valid = 1;
@@ -470,6 +479,21 @@ mod tests {
         let c1 = s.weighted_ring.iter().filter(|&&x| x == 1).count();
         assert_eq!(c0, 96);
         assert_eq!(c1, 32);
+        // SWRR must spread 3:1 smoothly in every 4-slot window (no tail clumping)
+        for win in s.weighted_ring.chunks_exact(4) {
+            assert_eq!(win.iter().filter(|&&x| x == 0).count(), 3);
+            assert_eq!(win.iter().filter(|&&x| x == 1).count(), 1);
+        }
+
+        // 4 equal WANs must cycle 0,1,2,3 across every 4 consecutive slots
+        let mut w4 = [WanState::default(); MAX_WANS];
+        for i in 0..4usize {
+            w4[i] = mk_wan(1, 1, (10 + i * 10) as u32, 10_000, i as u32);
+        }
+        let s4 = compute_wan_schedule(&w4, 4);
+        for win in s4.weighted_ring.chunks_exact(4) {
+            assert_eq!(win, &[0, 1, 2, 3]);
+        }
 
         // 20 equal lines (10 accounts x 2 channels)
         let mut w20 = [WanState::default(); MAX_WANS];
