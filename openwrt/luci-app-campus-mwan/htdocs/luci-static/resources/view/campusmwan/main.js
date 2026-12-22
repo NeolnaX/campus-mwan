@@ -95,8 +95,10 @@ function normalizeMdRows(list) {
 		var r = (list && list[i]) ? list[i] : {};
 		out.push({
 			idx: i + 1,
+			enabled: (r.enabled === undefined) ? true : !!r.enabled,
 			username: r.username || '',
 			password: r.password || '',
+			remark: r.remark || '',
 			lines: Array.isArray(r.lines) ? r.lines : []
 		});
 	}
@@ -106,7 +108,7 @@ function normalizeMdRows(list) {
 function initialVisibleCount(rows) {
 	var lastFilled = 0;
 	for (var i = 0; i < rows.length; i++) {
-		if (rows[i].username || rows[i].password) lastFilled = i + 1;
+		if (rows[i].username || rows[i].password || rows[i].remark) lastFilled = i + 1;
 	}
 	return Math.min(10, Math.max(2, lastFilled + (lastFilled >= 2 ? 1 : 0)));
 }
@@ -185,7 +187,11 @@ return view.extend({
 			'.cm-md-tbl td{padding:8px 12px;border-bottom:1px solid rgba(128,128,128,.13);vertical-align:middle;}',
 			'.cm-md-tbl tr:last-child td{border-bottom:none;}',
 			'.cm-md-idx{width:46px;text-align:center;font-weight:600;opacity:.78;}',
-			'.cm-md-inp{width:100%;max-width:250px;height:32px;padding:0 10px;border:1px solid rgba(128,128,128,.3);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;}',
+			'.cm-md-use{width:44px;text-align:center;}',
+			'.cm-md-use input{width:16px;height:16px;margin:0;cursor:pointer;vertical-align:middle;}',
+			'.cm-md-row-off{opacity:.48;}',
+			'.cm-md-inp{width:100%;max-width:230px;height:32px;padding:0 10px;border:1px solid rgba(128,128,128,.3);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;}',
+			'.cm-md-remark{width:100%;max-width:160px;height:32px;padding:0 9px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;font-size:12.5px;}',
 			'.cm-md-pwd{display:inline-flex;align-items:center;gap:4px;width:100%;max-width:250px;}',
 			'.cm-md-pwd .cm-md-inp{flex:1;max-width:none;}',
 			'.cm-md-ico{height:32px;padding:0 8px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;cursor:pointer;font-size:12px;opacity:.75;}',
@@ -661,6 +667,20 @@ return view.extend({
 				physManagedBanner.style.display = (workspaceTab === 'physical' && mdState.enabled) ? '' : 'none';
 			};
 
+			var updateMdTabBadges = function() {
+				for (var t = 0; t < MD_TABS.length; t++) {
+					var td = MD_TABS[t];
+					var btn = mdTabBtns[td.id];
+					if (!btn) continue;
+					var list = mdState.tabs[td.id] || [];
+					var activeCnt = 0;
+					for (var k = 0; k < list.length; k++) {
+						if (list[k].enabled && (list[k].username || '').trim() && list[k].password) activeCnt++;
+					}
+					btn.textContent = activeCnt > 0 ? (td.label + ' (' + activeCnt + ')') : td.label;
+				}
+			};
+
 			var renderMdTable = function() {
 				var tabDef = MD_TABS[0];
 				for (var t = 0; t < MD_TABS.length; t++) {
@@ -669,6 +689,7 @@ return view.extend({
 					if (mdTabBtns[td.id])
 						mdTabBtns[td.id].className = 'cm-md-tab' + (td.id === mdActiveTab ? ' active' : '');
 				}
+				updateMdTabBadges();
 				mdHintEl.textContent = tabDef.hint;
 
 				var rows = mdState.tabs[mdActiveTab];
@@ -680,13 +701,24 @@ return view.extend({
 				var frag = document.createDocumentFragment();
 				for (var idx = 0; idx < count; idx++) {
 					(function(row, i) {
+						var trEl = null;
+						var useCb = E('input', {
+							'type': 'checkbox',
+							'checked': row.enabled ? 'checked' : null,
+							'title': '勾选即参与多拨叠加',
+							'change': function(ev) {
+								row.enabled = !!ev.target.checked;
+								if (trEl) trEl.className = row.enabled ? '' : 'cm-md-row-off';
+								updateMdTabBadges();
+							}
+						});
 						var usrInp = E('input', {
 							'type': 'text',
 							'class': 'cm-md-inp',
 							'value': row.username,
 							'placeholder': '校园网账号（留空不使用）',
 							'autocomplete': 'off',
-							'input': function(ev) { row.username = ev.target.value; }
+							'input': function(ev) { row.username = ev.target.value; updateMdTabBadges(); }
 						});
 						var pwdInp = E('input', {
 							'type': 'password',
@@ -694,7 +726,15 @@ return view.extend({
 							'value': row.password,
 							'placeholder': '密码',
 							'autocomplete': 'new-password',
-							'input': function(ev) { row.password = ev.target.value; }
+							'input': function(ev) { row.password = ev.target.value; updateMdTabBadges(); }
+						});
+						var remInp = E('input', {
+							'type': 'text',
+							'class': 'cm-md-remark',
+							'value': row.remark || '',
+							'placeholder': '备注（区分账号）',
+							'maxlength': '64',
+							'input': function(ev) { row.remark = ev.target.value; }
 						});
 						var eyeBtn = E('button', {
 							'type': 'button',
@@ -712,20 +752,26 @@ return view.extend({
 							'click': function() {
 								row.username = '';
 								row.password = '';
+								row.remark = '';
 								usrInp.value = '';
 								pwdInp.value = '';
+								remInp.value = '';
+								updateMdTabBadges();
 							}
 						}, '×');
-						var stTd = E('td', { 'style': 'min-width:210px;' }, [self._renderMdLines(row.lines)]);
+						var stTd = E('td', { 'style': 'min-width:190px;' }, [self._renderMdLines(row.lines)]);
 						mdStatusCells[i] = stTd;
 
-						frag.appendChild(E('tr', {}, [
+						trEl = E('tr', { 'class': row.enabled ? '' : 'cm-md-row-off' }, [
 							E('td', { 'class': 'cm-md-idx' }, String(row.idx)),
+							E('td', { 'class': 'cm-md-use' }, [useCb]),
 							E('td', {}, [usrInp]),
 							E('td', {}, [E('div', { 'class': 'cm-md-pwd' }, [pwdInp, eyeBtn])]),
 							stTd,
-							E('td', { 'style': 'width:42px;text-align:center;' }, [clrBtn])
-						]));
+							E('td', {}, [remInp]),
+							E('td', { 'style': 'width:40px;text-align:center;' }, [clrBtn])
+						]);
+						frag.appendChild(trEl);
 					})(rows[idx], idx);
 				}
 				mdTbody.innerHTML = '';
@@ -742,15 +788,17 @@ return view.extend({
 					updateMdSummary();
 					mdDhcpStatusHost.innerHTML = '';
 					mdDhcpStatusHost.appendChild(self._renderMdLines(mdState.dhcp_lines));
-					var curRows = cur.tabs[mdActiveTab] || [];
-					for (var i = 0; i < 10; i++) {
-						var lines = (curRows[i] && Array.isArray(curRows[i].lines)) ? curRows[i].lines : [];
-						mdState.tabs[mdActiveTab][i].lines = lines;
-						if (mdStatusCells[i]) {
-							mdStatusCells[i].innerHTML = '';
-							mdStatusCells[i].appendChild(self._renderMdLines(lines));
+					['both', 'wired', 'wireless'].forEach(function(m) {
+						var curRows = cur.tabs[m] || [];
+						for (var i = 0; i < 10; i++) {
+							var lines = (curRows[i] && Array.isArray(curRows[i].lines)) ? curRows[i].lines : [];
+							mdState.tabs[m][i].lines = lines;
+							if (m === mdActiveTab && mdStatusCells[i]) {
+								mdStatusCells[i].innerHTML = '';
+								mdStatusCells[i].appendChild(self._renderMdLines(lines));
+							}
 						}
-					}
+					});
 				}).catch(function() {});
 			};
 
@@ -776,19 +824,21 @@ return view.extend({
 					if (self._mdSaving) return;
 
 					var payloadTabs = { both: [], wired: [], wireless: [] };
-					var hasAnyInActive = false;
+					var hasAnyEnabled = false;
 					['both', 'wired', 'wireless'].forEach(function(m) {
 						mdState.tabs[m].forEach(function(r) {
 							var u = (r.username || '').trim();
 							var p = r.password || '';
-							if (m === mdActiveTab && u && p) hasAnyInActive = true;
-							payloadTabs[m].push({ username: u, password: p });
+							var en = (r.enabled === undefined) ? true : !!r.enabled;
+							var rem = (r.remark || '').trim();
+							if (en && u && p) hasAnyEnabled = true;
+							payloadTabs[m].push({ enabled: en, username: u, password: p, remark: rem });
 						});
 					});
 
 					// Auto-enable check: skip empty account validation when pure DHCP mode is chosen
-					if (mdState.enabled && mdState.auth_proto !== 'dhcp_only' && !hasAnyInActive) {
-						ui.addNotification(null, E('p', '请至少填写 1 组完整的校园网账号和密码后再启用多拨（若无需认证请切换为「纯 DHCP 免认证多拨」）。'), 'warning');
+					if (mdState.enabled && mdState.auth_proto !== 'dhcp_only' && !hasAnyEnabled) {
+						ui.addNotification(null, E('p', '请至少在任意选项卡勾选并填写 1 组完整的校园网账号和密码后再启用多拨（若无需认证请切换为「纯 DHCP 免认证多拨」）。'), 'warning');
 						return;
 					}
 
@@ -843,10 +893,12 @@ return view.extend({
 						E('table', { 'class': 'cm-md-tbl' }, [
 							E('thead', {}, E('tr', {}, [
 								E('th', { 'class': 'cm-md-idx' }, '#'),
+								E('th', { 'class': 'cm-md-use' }, '使用'),
 								E('th', {}, '校园网账号'),
 								E('th', {}, '密码'),
 								E('th', {}, '当前线路状态'),
-								E('th', { 'style': 'width:42px;text-align:center;' }, '')
+								E('th', {}, '备注'),
+								E('th', { 'style': 'width:40px;text-align:center;' }, '')
 							])),
 							mdTbody
 						])
@@ -869,7 +921,7 @@ return view.extend({
 							mdEnCb,
 							E('strong', {}, '启用单线多拨负载均衡（全自动托管）')
 						]),
-						E('p', { 'class': 'cm-md-sub' }, '支持广东天翼 / 深澜 Srun4K / 锐捷 ePortal / Dr.COM / 纯 DHCP 多拨：填完保存即自动建带大厂 OUI 的 macvlan 虚拟网口、独立认证并接管上方 eBPF 负载均衡。')
+						E('p', { 'class': 'cm-md-sub' }, '三个选项卡中已勾选的账号全部同时叠加为虚拟 WAN（同时认证每账号生成 2 条：有线+无线；仅限有线/仅限无线各 1 条），支持广东天翼 / 深澜 Srun4K / 锐捷 / Dr.COM / 纯 DHCP，自动分配真实大厂 MAC 并接管上方 eBPF 负载均衡。')
 					]),
 					E('div', { 'class': 'cm-ctrls' }, [
 						E('span', { 'style': 'font-size:12px;opacity:.75;' }, '多拨协议:'),
