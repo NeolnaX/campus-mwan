@@ -2,7 +2,7 @@
 #![no_main]
 
 use aya_ebpf::{
-    helpers::{bpf_get_smp_processor_id, bpf_ktime_get_ns, bpf_skb_load_bytes},
+    helpers::{bpf_ktime_get_ns, bpf_skb_load_bytes},
     macros::{classifier, map},
     maps::{lpm_trie::Key, Array, HashMap, LpmTrie, LruHashMap, PerCpuArray},
     programs::TcContext,
@@ -57,6 +57,10 @@ static WAN_STATS: PerCpuArray<WanCounters> = PerCpuArray::with_max_entries(MAX_W
 
 #[map]
 static SCRATCH: PerCpuArray<MwanScratch> = PerCpuArray::with_max_entries(1, 0);
+
+// Global round-robin cursor across all CPUs (only incremented on new sticky flows)
+#[map]
+static RR_CURSOR: Array<u32> = Array::with_max_entries(1, 0);
 
 #[inline(always)]
 fn read_be16(buf: &[u8], off: usize) -> u16 {
@@ -194,12 +198,24 @@ fn lookup_lpm_rule(dst_ip_host: u32) -> PolicyRule {
 }
 
 #[inline(never)]
+fn next_rr_seed(fallback_hash: u32) -> u32 {
+    if let Some(ptr) = RR_CURSOR.get_ptr_mut(0) {
+        unsafe {
+            let cur = core::ptr::read_volatile(ptr);
+            let next = cur.wrapping_add(1);
+            core::ptr::write_volatile(ptr, next);
+            return cur;
+        }
+    }
+    fallback_hash
+}
+
+#[inline(never)]
 fn sticky_lookup_or_update(
     sticky_key: u32,
     now: u64,
     timeout_ns: u64,
     mode_and_count: u64,
-    rr_seed: u32,
 ) -> u64 {
     // Packed return: low 32 bits = chosen_wan (i32 as u32), high 32 bits = flags (1=hit, 2=failover).
     let eff_mode = (mode_and_count >> 32) as u32;
@@ -215,7 +231,12 @@ fn sticky_lookup_or_update(
                 return (1u64 << 32) | (prev_wan as u64);
             }
             // Previous sticky WAN went DOWN: immediately re-elect a healthy WAN.
-            let next_wan = select_wan_from_map(eff_mode, rr_seed, wan_count);
+            let seed = if eff_mode == MODE_WEIGHTED {
+                next_rr_seed(sticky_key)
+            } else {
+                sticky_key
+            };
+            let next_wan = select_wan_from_map(eff_mode, seed, wan_count);
             if next_wan >= 0 {
                 let fwmark = match WAN_TABLE.get_ptr(next_wan as u32) {
                     Some(w) => unsafe { (*w).fwmark },
@@ -231,7 +252,12 @@ fn sticky_lookup_or_update(
         }
     }
 
-    let chosen = select_wan_from_map(eff_mode, rr_seed, wan_count);
+    let seed = if eff_mode == MODE_WEIGHTED {
+        next_rr_seed(sticky_key)
+    } else {
+        sticky_key
+    };
+    let chosen = select_wan_from_map(eff_mode, seed, wan_count);
     if chosen >= 0 {
         let fwmark = match WAN_TABLE.get_ptr(chosen as u32) {
             Some(w) => unsafe { (*w).fwmark },
@@ -395,16 +421,7 @@ fn handle_ipv4(ctx: &TcContext) -> i32 {
             let now = unsafe { bpf_ktime_get_ns() };
             let timeout_ns = (sticky_timeout_s as u64).saturating_mul(1_000_000_000);
             let mode_and_count = ((eff_mode as u64) << 32) | (wan_count as u64);
-            // Smooth weighted round-robin for new flows in weighted mode so even small
-            // concurrency (e.g. 4-16 parallel flows) spreads evenly across all healthy WANs.
-            let rr_seed = if eff_mode == MODE_WEIGHTED {
-                let misses = unsafe { (*gs_ptr).sticky_misses } as u32;
-                misses.wrapping_add(unsafe { bpf_get_smp_processor_id() })
-            } else {
-                sticky_key
-            };
-            let packed =
-                sticky_lookup_or_update(sticky_key, now, timeout_ns, mode_and_count, rr_seed);
+            let packed = sticky_lookup_or_update(sticky_key, now, timeout_ns, mode_and_count);
             let w = (packed as u32) as i32;
             let sf = (packed >> 32) as u32;
             chosen_wan = w;
