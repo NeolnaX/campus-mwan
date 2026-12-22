@@ -1,6 +1,6 @@
 {
   "admin/network/campusmwan": {
-    "title": "CampusMWAN 多线分流",
+    "title": "CampusMWAN 多线与多拨",
     "order": 42,
     "action": {
       "type": "view",

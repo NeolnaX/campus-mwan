@@ -13,6 +13,36 @@ var callSetMode = rpc.declare({
 	expect: {}
 });
 
+var callMdStatus = rpc.declare({
+	object: 'luci.multidial',
+	method: 'status',
+	expect: {}
+});
+var callMdSaveApply = rpc.declare({
+	object: 'luci.multidial',
+	method: 'save_and_apply',
+	params: [ 'enabled', 'mode', 'parent_iface', 'balance_mode', 'sticky_mode', 'tabs' ],
+	expect: {}
+});
+
+var MD_TABS = [
+	{
+		id: 'both',
+		label: '同时认证（双通道）',
+		hint: '每个账号自动建 1 条有线（Windows）+ 1 条无线（Android）双通道，同时认证并叠加带宽。'
+	},
+	{
+		id: 'wired',
+		label: '仅限有线',
+		hint: '每个账号建立 1 条有线通道（Windows 客户端通道），认证后自动加入负载均衡。'
+	},
+	{
+		id: 'wireless',
+		label: '仅限无线',
+		hint: '每个账号建立 1 条无线通道（Android 客户端通道），认证后自动加入负载均衡。'
+	}
+];
+
 function fmtRate(bps) {
 	bps = Number(bps) || 0;
 	var mbps = (bps * 8) / 1e6;
@@ -54,18 +84,49 @@ function modeLabel(m) {
 	return '主备故障切换';
 }
 
+function normalizeMdRows(list) {
+	var out = [];
+	for (var i = 0; i < 10; i++) {
+		var r = (list && list[i]) ? list[i] : {};
+		out.push({
+			idx: i + 1,
+			username: r.username || '',
+			password: r.password || '',
+			lines: Array.isArray(r.lines) ? r.lines : []
+		});
+	}
+	return out;
+}
+
+function initialVisibleCount(rows) {
+	var lastFilled = 0;
+	for (var i = 0; i < rows.length; i++) {
+		if (rows[i].username || rows[i].password) lastFilled = i + 1;
+	}
+	return Math.min(10, Math.max(2, lastFilled + (lastFilled >= 2 ? 1 : 0)));
+}
+
 return view.extend({
 	_paused: false,
 	_interval: 2,
 	_pollFn: null,
+	_pollTick: 0,
+	_mdSaving: false,
 
 	load: function() {
 		var t0 = performance.now();
-		return callStats().then(function(d) {
-			return { data: d || {}, rtt: performance.now() - t0 };
-		}).catch(function() {
-			return { data: {}, rtt: 0 };
-		});
+		return Promise.all([
+			callStats().then(function(d) {
+				return { data: d || {}, rtt: performance.now() - t0 };
+			}).catch(function() {
+				return { data: {}, rtt: 0 };
+			}),
+			callMdStatus().then(function(md) {
+				return (md && typeof md === 'object' && ('tabs' in md)) ? md : null;
+			}).catch(function() {
+				return null;
+			})
+		]);
 	},
 
 	_injectCss: function() {
@@ -73,7 +134,8 @@ return view.extend({
 		var s = document.createElement('style');
 		s.id = 'cm-css';
 		s.textContent = [
-			'.cm-wrap{--cm-bd:rgba(128,128,128,.2);--cm-bg:rgba(128,128,128,.045);font-variant-numeric:tabular-nums;}',
+			'body.cm-md-active .cbi-page-actions{display:none!important;}',
+			'.cm-wrap{--cm-bd:rgba(128,128,128,.2);--cm-bg:rgba(128,128,128,.045);--cm-bg2:rgba(128,128,128,.09);font-variant-numeric:tabular-nums;}',
 			'.cm-hero{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px;border:1px solid var(--cm-bd);border-radius:12px;background:var(--cm-bg);margin-bottom:12px;}',
 			'.cm-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border:1px solid var(--cm-bd);border-radius:10px;background:var(--cm-bg);margin-bottom:14px;}',
 			'.cm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:14px;}',
@@ -94,7 +156,42 @@ return view.extend({
 			'.cm-wan-hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;}',
 			'.cm-wan-meta{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;font-size:12px;margin-top:8px;}',
 			'.cm-bar-track{height:6px;border-radius:4px;background:rgba(128,128,128,.18);overflow:hidden;margin-top:8px;}',
-			'.cm-bar-fill{height:100%;background:linear-gradient(90deg,#10b981,#3b82f6);transition:width .3s ease;}'
+			'.cm-bar-fill{height:100%;background:linear-gradient(90deg,#10b981,#3b82f6);transition:width .3s ease;}',
+			'.cm-modebar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:6px;border:1px solid var(--cm-bd);border-radius:10px;background:var(--cm-bg);margin-bottom:14px;}',
+			'.cm-modegrp{display:flex;flex-wrap:wrap;gap:6px;}',
+			'.cm-modebtn{display:inline-flex;align-items:center;gap:7px;padding:8px 15px;border-radius:8px;border:1px solid transparent;background:transparent;font-size:13px;font-weight:600;cursor:pointer;color:inherit;opacity:.76;transition:all .15s ease;}',
+			'.cm-modebtn:hover{opacity:1;background:var(--cm-bg2);}',
+			'.cm-modebtn.active{opacity:1;background:rgba(59,130,246,.15);border-color:rgba(59,130,246,.42);color:#3b82f6;}',
+			'.cm-md-banner{padding:10px 14px;border-radius:10px;border:1px solid rgba(245,158,11,.42);background:rgba(245,158,11,.08);font-size:12.5px;margin-bottom:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;}',
+			'.cm-md-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;}',
+			'.cm-md-check{display:inline-flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;}',
+			'.cm-md-check input{width:17px;height:17px;margin:0;cursor:pointer;}',
+			'.cm-md-sub{font-size:12.5px;opacity:.74;margin:4px 0 0;line-height:1.5;}',
+			'.cm-md-advbox{margin-top:12px;padding:12px 14px;border-radius:8px;border:1px dashed var(--cm-bd);background:rgba(128,128,128,.04);display:flex;flex-wrap:wrap;align-items:center;gap:12px;font-size:12.5px;}',
+			'.cm-md-advbox label{display:inline-flex;align-items:center;gap:6px;}',
+			'.cm-md-advbox select,.cm-md-advbox input{height:30px;font-size:12px;padding:0 8px;border-radius:6px;}',
+			'.cm-md-tabs{display:inline-flex;border:1px solid var(--cm-bd);border-radius:8px;overflow:hidden;margin:12px 0 8px;background:var(--cm-bg);}',
+			'.cm-md-tab{border:none;background:transparent;padding:7px 14px;font-size:12.5px;font-weight:500;cursor:pointer;color:inherit;transition:background .15s,color .15s;}',
+			'.cm-md-tab:not(:last-child){border-right:1px solid var(--cm-bd);}',
+			'.cm-md-tab.active{background:#2563eb;color:#fff;font-weight:600;}',
+			'.cm-md-tblwrap{border:1px solid var(--cm-bd);border-radius:10px;overflow:hidden;margin-top:8px;}',
+			'.cm-md-tbl{width:100%;border-collapse:collapse;font-size:13px;}',
+			'.cm-md-tbl th{padding:9px 12px;text-align:left;font-size:12px;font-weight:600;opacity:.76;border-bottom:1px solid var(--cm-bd);background:rgba(128,128,128,.05);}',
+			'.cm-md-tbl td{padding:8px 12px;border-bottom:1px solid rgba(128,128,128,.13);vertical-align:middle;}',
+			'.cm-md-tbl tr:last-child td{border-bottom:none;}',
+			'.cm-md-idx{width:46px;text-align:center;font-weight:600;opacity:.78;}',
+			'.cm-md-inp{width:100%;max-width:250px;height:32px;padding:0 10px;border:1px solid rgba(128,128,128,.3);border-radius:6px;background:transparent;color:inherit;box-sizing:border-box;}',
+			'.cm-md-pwd{display:inline-flex;align-items:center;gap:4px;width:100%;max-width:250px;}',
+			'.cm-md-pwd .cm-md-inp{flex:1;max-width:none;}',
+			'.cm-md-ico{height:32px;padding:0 8px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:transparent;color:inherit;cursor:pointer;font-size:12px;opacity:.75;}',
+			'.cm-md-ico:hover{opacity:1;background:var(--cm-bg2);}',
+			'.cm-md-linerow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:2px 0;font-size:12px;}',
+			'.cm-md-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:4px;font-size:11.5px;font-weight:600;border:1px solid rgba(128,128,128,.25);}',
+			'.cm-md-badge.ok{color:#10b981;border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.1);}',
+			'.cm-md-badge.warn{color:#f59e0b;border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.1);}',
+			'.cm-md-badge.down{color:#ef4444;border-color:rgba(239,68,68,.38);background:rgba(239,68,68,.08);}',
+			'.cm-md-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;}',
+			'.cm-md-foot-g{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}'
 		].join('\n');
 		document.head.appendChild(s);
 	},
@@ -109,13 +206,47 @@ return view.extend({
 		poll.add(this._pollFn, this._interval);
 	},
 
-	render: function(initial) {
+	_renderMdLines: function(lines) {
+		if (!lines || !lines.length)
+			return E('span', { 'style': 'opacity:.42;' }, '—');
+		return E('div', {}, lines.map(function(l) {
+			var stateTxt, cls;
+			if (l.mwan_online && l.auth_running) {
+				stateTxt = '在线';
+				cls = 'ok';
+			} else if (l.mwan_online) {
+				stateTxt = '线路在线';
+				cls = 'ok';
+			} else if (l.ip && l.auth_running) {
+				stateTxt = '认证中';
+				cls = 'warn';
+			} else if (l.ip) {
+				stateTxt = '已获IP';
+				cls = 'warn';
+			} else {
+				stateTxt = '未获IP';
+				cls = 'down';
+			}
+			var rtt = (l.mwan_online && l.rtt_ms > 0) ? (' ' + Number(l.rtt_ms).toFixed(1) + 'ms') : '';
+			return E('div', { 'class': 'cm-md-linerow' }, [
+				E('span', { 'style': 'opacity:.78;' }, l.role_label),
+				E('span', { 'class': 'cm-mono' }, l.ip || l.dev),
+				E('span', { 'class': 'cm-md-badge ' + cls }, stateTxt + rtt)
+			]);
+		}));
+	},
+
+	render: function(loaded) {
 		this._injectCss();
 		var self = this;
+		var initial = (loaded && loaded[0]) ? loaded[0] : { data: {}, rtt: 0 };
+		var mdInit = (loaded && loaded[1]) ? loaded[1] : null;
+		var hasMd = !!mdInit;
 
 		var statusPill = E('span', { 'class': 'cm-pill warn' }, [E('span', { 'class': 'cm-dot' }), E('span', {}, '加载中...')]);
 		var modePill = E('span', { 'class': 'cm-pill info' }, '模式: -');
 		var stickyPill = E('span', { 'class': 'cm-pill' }, '粘滞: -');
+		var mdTopPill = E('span', { 'class': 'cm-pill ok', 'style': 'display:none;' }, [E('span', { 'class': 'cm-dot' }), E('span', {}, '单线多拨')]);
 		var rttPill = E('span', { 'class': 'cm-pill info' }, 'RPC - ms');
 
 		var switchMode = function(mode) {
@@ -170,7 +301,7 @@ return view.extend({
 			var rules = d.rules || {};
 
 			statusPill.className = 'cm-pill ' + (d.running ? 'ok' : 'warn');
-			statusPill.lastChild.textContent = d.running ? ('eBPF clsact 在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
+			statusPill.lastChild.textContent = d.running ? ('eBPF 在线 · ' + (d.iface || 'br-lan')) : '引擎未运行';
 			modePill.textContent = '模式: ' + modeLabel(d.mode);
 			stickyPill.textContent = '粘滞: ' + (d.sticky_mode || 'dst') + ' (' + (d.sticky_timeout_s || 600) + 's)';
 			rttPill.textContent = 'RPC ' + (rtt > 0 ? rtt.toFixed(1) : '<1') + ' ms · 运行 ' + fmtDuration(d.uptime_s || 0);
@@ -197,7 +328,10 @@ return view.extend({
 			var totalBytes = Math.max(1, Number(g.total_bytes) || 0);
 			var frag = document.createDocumentFragment();
 			if (!wans.length) {
-				frag.appendChild(E('div', { 'class': 'cm-card', 'style': 'opacity:.7;' }, '尚未配置启用的 WAN 接口，请在下方添加并启用。'));
+				frag.appendChild(E('div', { 'class': 'cm-card', 'style': 'opacity:.7;' },
+					hasMd
+						? '当前暂无运行中的多线出口：可在下方直接填写校园网账号一键启动「单线多拨」，或切到「物理多 WAN」手动添加接口。'
+						: '尚未配置启用的 WAN 接口，请在下方添加并启用。'));
 			} else {
 				wans.forEach(function(w) {
 					var share = Math.min(100, ((Number(w.bytes) || 0) * 100) / totalBytes);
@@ -232,18 +366,443 @@ return view.extend({
 			wanGrid.appendChild(frag);
 		};
 
-		var doRefresh = function() {
-			var t0 = performance.now();
-			return callStats().then(function(data) {
-				updateUI(data || {}, performance.now() - t0);
-			}).catch(function() {});
+		/* === Unified Workspace Switcher: Single-Line Multi-Dial vs Physical Multi-WAN === */
+		var initWans = (initial.data && Array.isArray(initial.data.wans)) ? initial.data.wans : [];
+		var initHealthy = (initial.data && initial.data.global) ? (Number(initial.data.global.healthy_wans) || 0) : 0;
+		var workspaceTab = 'physical';
+		if (hasMd) {
+			if (mdInit.enabled) {
+				workspaceTab = 'multidial';
+			} else if (initHealthy >= 2 && initWans.length >= 2) {
+				workspaceTab = 'physical';
+			} else {
+				workspaceTab = 'multidial';
+			}
+		}
+
+		var physNodes = [];
+		var mdPanel = E('div', {});
+		var physManagedBanner = E('div', { 'class': 'cm-md-banner', 'style': 'display:none;' });
+		var modeBtnMd = null;
+		var modeBtnPhys = null;
+
+		var applyWorkspaceTab = function(tab) {
+			workspaceTab = tab;
+			document.body.classList.toggle('cm-md-active', hasMd && tab === 'multidial');
+			if (modeBtnMd) modeBtnMd.className = 'cm-modebtn' + (tab === 'multidial' ? ' active' : '');
+			if (modeBtnPhys) modeBtnPhys.className = 'cm-modebtn' + (tab === 'physical' ? ' active' : '');
+			mdPanel.style.display = (hasMd && tab === 'multidial') ? '' : 'none';
+			for (var i = 0; i < physNodes.length; i++)
+				physNodes[i].style.display = (tab === 'physical') ? '' : 'none';
+			if (hasMd)
+				physManagedBanner.style.display = (tab === 'physical' && mdState && mdState.enabled) ? '' : 'none';
 		};
 
-		var dashboardNode = E('div', { 'class': 'cm-wrap' }, [
+		var bindPhysSection = function(sec) {
+			var origRender = sec.render.bind(sec);
+			sec.render = function() {
+				return Promise.resolve(origRender.apply(this, arguments)).then(function(el) {
+					physNodes.push(el);
+					if (el && el.style)
+						el.style.display = (workspaceTab === 'physical') ? '' : 'none';
+					return el;
+				});
+			};
+		};
+
+		var mdState = null;
+		var refreshMdOnly = function() { return Promise.resolve(); };
+		var modeBarNode = null;
+
+		if (hasMd) {
+			mdState = {
+				enabled: !!mdInit.enabled,
+				mode: (mdInit.mode === 'wired' || mdInit.mode === 'wireless') ? mdInit.mode : 'both',
+				parent_iface: mdInit.parent_iface || 'wan',
+				parent_dev: mdInit.parent_dev || 'eth1',
+				balance_mode: mdInit.balance_mode || 'weighted',
+				sticky_mode: mdInit.sticky_mode || 'flow',
+				summary: mdInit.summary || { total_lines: 0, ip_ready: 0, auth_running: 0, mwan_online: 0 },
+				tabs: {
+					both: normalizeMdRows(mdInit.tabs && mdInit.tabs.both),
+					wired: normalizeMdRows(mdInit.tabs && mdInit.tabs.wired),
+					wireless: normalizeMdRows(mdInit.tabs && mdInit.tabs.wireless)
+				}
+			};
+			var mdActiveTab = mdState.mode;
+			var mdVisible = {
+				both: initialVisibleCount(mdState.tabs.both),
+				wired: initialVisibleCount(mdState.tabs.wired),
+				wireless: initialVisibleCount(mdState.tabs.wireless)
+			};
+			var mdAdvOpen = false;
+			var mdStatusCells = [];
+			var mdTabBtns = {};
+
+			var mdTabDot = E('span', { 'class': 'cm-dot', 'style': 'color:#10b981;' + (mdState.enabled ? '' : 'display:none;') });
+			var syncSaveBtnLabel = function() {
+				if (self._mdSaving) return;
+				mdSaveBtn.textContent = mdState.enabled ? '保存并应用多拨' : '保存设置（多拨未启用）';
+			};
+
+			var mdEnCb = E('input', {
+				'type': 'checkbox',
+				'checked': mdState.enabled ? 'checked' : null,
+				'change': function(ev) {
+					mdState.enabled = !!ev.target.checked;
+					syncSaveBtnLabel();
+				}
+			});
+
+			var mdParentInp = E('input', {
+				'type': 'text',
+				'class': 'cbi-input-text',
+				'style': 'width:84px;',
+				'value': mdState.parent_iface,
+				'placeholder': 'wan',
+				'input': function(ev) { mdState.parent_iface = (ev.target.value || 'wan').trim(); }
+			});
+
+			var mdBalSel = E('select', {
+				'class': 'cbi-input-select',
+				'change': function(ev) { mdState.balance_mode = ev.target.value; }
+			}, [
+				E('option', { 'value': 'weighted', 'selected': mdState.balance_mode === 'weighted' ? 'selected' : null }, '加权负载均衡'),
+				E('option', { 'value': 'lowest_rtt', 'selected': mdState.balance_mode === 'lowest_rtt' ? 'selected' : null }, '最低延迟选路'),
+				E('option', { 'value': 'failover', 'selected': mdState.balance_mode === 'failover' ? 'selected' : null }, '主备故障切换')
+			]);
+
+			var mdStickySel = E('select', {
+				'class': 'cbi-input-select',
+				'change': function(ev) { mdState.sticky_mode = ev.target.value; }
+			}, [
+				E('option', { 'value': 'flow', 'selected': mdState.sticky_mode === 'flow' ? 'selected' : null }, '5元组按流（最大化叠加带宽）'),
+				E('option', { 'value': 'dst', 'selected': mdState.sticky_mode === 'dst' ? 'selected' : null }, '源IP+目标IP（游戏/网银防掉线）'),
+				E('option', { 'value': 'src', 'selected': mdState.sticky_mode === 'src' ? 'selected' : null }, '按终端源IP')
+			]);
+
+			var mdAdvBox = E('div', { 'class': 'cm-md-advbox', 'style': 'display:none;' }, [
+				E('label', {}, ['物理父接口:', mdParentInp]),
+				E('label', {}, ['选路策略:', mdBalSel]),
+				E('label', {}, ['会话粘滞:', mdStickySel]),
+				E('a', {
+					'class': 'cbi-button cbi-button-neutral',
+					'href': L.url('admin', 'services', 'campusauth', 'esurfingclient')
+				}, '广东天翼高级配置 →')
+			]);
+
+			var mdAdvBtn = E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-neutral',
+				'click': function() {
+					mdAdvOpen = !mdAdvOpen;
+					mdAdvBox.style.display = mdAdvOpen ? '' : 'none';
+					mdAdvBtn.textContent = mdAdvOpen ? '收起高级参数' : '⚙ 高级参数';
+				}
+			}, '⚙ 高级参数');
+
+			var mdSummaryEl = E('div', { 'style': 'font-size:12.5px;opacity:.84;margin-top:8px;' });
+			var mdHintEl = E('div', { 'style': 'font-size:12px;opacity:.72;margin-bottom:4px;' });
+			var mdTbody = E('tbody', {});
+			var mdAddBtn = E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-neutral',
+				'click': function() {
+					if (mdVisible[mdActiveTab] < 10) {
+						mdVisible[mdActiveTab]++;
+						renderMdTable();
+					}
+				}
+			}, '+ 添加账号');
+
+			var updateMdSummary = function() {
+				var sm = mdState.summary || {};
+				var tot = Number(sm.total_lines) || 0;
+				var ipOk = Number(sm.ip_ready) || 0;
+				var authOk = Number(sm.auth_running) || 0;
+				var mwOk = Number(sm.mwan_online) || 0;
+
+				mdSummaryEl.textContent = mdState.enabled
+					? ('共 ' + tot + ' 条虚拟线路：已获 IP ' + ipOk + ' · 认证运行 ' + authOk + ' · 负载均衡在线 ' + mwOk + '（父网卡 ' + (mdState.parent_dev || 'eth1') + '）')
+					: ('当前未启用单线多拨（填写账号后勾选上方开关并点保存，将自动创建虚拟网口并接管负载均衡）');
+
+				if (mdState.enabled) {
+					mdTopPill.style.display = '';
+					mdTopPill.className = 'cm-pill ' + (tot > 0 && mwOk === tot ? 'ok' : 'warn');
+					mdTopPill.lastChild.textContent = '单线多拨托管中 ' + mwOk + '/' + tot;
+					mdTabDot.style.display = '';
+				} else {
+					mdTopPill.style.display = 'none';
+					mdTabDot.style.display = 'none';
+				}
+
+				physManagedBanner.innerHTML = '';
+				physManagedBanner.appendChild(E('span', {},
+					'提示：当前处于「单线多拨」自动托管模式（已接管 ' + tot + ' 条虚拟线路），下方 WAN 接口表会自动维护。如需改用物理多 WAN，请先在「单线多拨」中取消勾选并保存。'));
+				physManagedBanner.appendChild(E('button', {
+					'type': 'button',
+					'class': 'cbi-button cbi-button-neutral',
+					'click': function() { applyWorkspaceTab('multidial'); }
+				}, '返回单线多拨'));
+				physManagedBanner.style.display = (workspaceTab === 'physical' && mdState.enabled) ? '' : 'none';
+			};
+
+			var renderMdTable = function() {
+				var tabDef = MD_TABS[0];
+				for (var t = 0; t < MD_TABS.length; t++) {
+					var td = MD_TABS[t];
+					if (td.id === mdActiveTab) tabDef = td;
+					if (mdTabBtns[td.id])
+						mdTabBtns[td.id].className = 'cm-md-tab' + (td.id === mdActiveTab ? ' active' : '');
+				}
+				mdHintEl.textContent = tabDef.hint;
+
+				var rows = mdState.tabs[mdActiveTab];
+				var count = mdVisible[mdActiveTab];
+				mdAddBtn.style.display = (count < 10) ? '' : 'none';
+				mdAddBtn.textContent = '+ 添加账号 (' + count + '/10)';
+
+				mdStatusCells = [];
+				var frag = document.createDocumentFragment();
+				for (var idx = 0; idx < count; idx++) {
+					(function(row, i) {
+						var usrInp = E('input', {
+							'type': 'text',
+							'class': 'cm-md-inp',
+							'value': row.username,
+							'placeholder': '校园网账号（留空不使用）',
+							'autocomplete': 'off',
+							'input': function(ev) { row.username = ev.target.value; }
+						});
+						var pwdInp = E('input', {
+							'type': 'password',
+							'class': 'cm-md-inp',
+							'value': row.password,
+							'placeholder': '密码',
+							'autocomplete': 'new-password',
+							'input': function(ev) { row.password = ev.target.value; }
+						});
+						var eyeBtn = E('button', {
+							'type': 'button',
+							'class': 'cm-md-ico',
+							'title': '显示 / 隐藏密码',
+							'click': function() {
+								pwdInp.type = (pwdInp.type === 'password') ? 'text' : 'password';
+								eyeBtn.textContent = (pwdInp.type === 'password') ? '显' : '隐';
+							}
+						}, '显');
+						var clrBtn = E('button', {
+							'type': 'button',
+							'class': 'cm-md-ico',
+							'title': '清空本行',
+							'click': function() {
+								row.username = '';
+								row.password = '';
+								usrInp.value = '';
+								pwdInp.value = '';
+							}
+						}, '×');
+						var stTd = E('td', { 'style': 'min-width:210px;' }, [self._renderMdLines(row.lines)]);
+						mdStatusCells[i] = stTd;
+
+						frag.appendChild(E('tr', {}, [
+							E('td', { 'class': 'cm-md-idx' }, String(row.idx)),
+							E('td', {}, [usrInp]),
+							E('td', {}, [E('div', { 'class': 'cm-md-pwd' }, [pwdInp, eyeBtn])]),
+							stTd,
+							E('td', { 'style': 'width:42px;text-align:center;' }, [clrBtn])
+						]));
+					})(rows[idx], idx);
+				}
+				mdTbody.innerHTML = '';
+				mdTbody.appendChild(frag);
+			};
+
+			refreshMdOnly = function() {
+				if (self._mdSaving) return Promise.resolve();
+				return callMdStatus().then(function(cur) {
+					if (!cur || !cur.tabs) return;
+					mdState.summary = cur.summary || mdState.summary;
+					mdState.parent_dev = cur.parent_dev || mdState.parent_dev;
+					updateMdSummary();
+					var curRows = cur.tabs[mdActiveTab] || [];
+					for (var i = 0; i < 10; i++) {
+						var lines = (curRows[i] && Array.isArray(curRows[i].lines)) ? curRows[i].lines : [];
+						mdState.tabs[mdActiveTab][i].lines = lines;
+						if (mdStatusCells[i]) {
+							mdStatusCells[i].innerHTML = '';
+							mdStatusCells[i].appendChild(self._renderMdLines(lines));
+						}
+					}
+				}).catch(function() {});
+			};
+
+			var mdTabBar = E('div', { 'class': 'cm-md-tabs' }, MD_TABS.map(function(td) {
+				var btn = E('button', {
+					'type': 'button',
+					'class': 'cm-md-tab' + (td.id === mdActiveTab ? ' active' : ''),
+					'click': function() {
+						mdActiveTab = td.id;
+						mdState.mode = td.id;
+						renderMdTable();
+						refreshMdOnly();
+					}
+				}, td.label);
+				mdTabBtns[td.id] = btn;
+				return btn;
+			}));
+
+			var mdSaveBtn = E('button', {
+				'type': 'button',
+				'class': 'cbi-button cbi-button-apply',
+				'click': function() {
+					if (self._mdSaving) return;
+
+					var payloadTabs = { both: [], wired: [], wireless: [] };
+					var hasAnyInActive = false;
+					['both', 'wired', 'wireless'].forEach(function(m) {
+						mdState.tabs[m].forEach(function(r) {
+							var u = (r.username || '').trim();
+							var p = r.password || '';
+							if (m === mdActiveTab && u && p) hasAnyInActive = true;
+							payloadTabs[m].push({ username: u, password: p });
+						});
+					});
+
+					// Auto-enable if user filled accounts and clicked Save without toggling the checkbox? No, respect checkbox,
+					// but remind cleanly if enabled is checked with 0 complete rows.
+					if (mdState.enabled && !hasAnyInActive) {
+						ui.addNotification(null, E('p', '请至少填写 1 组完整的校园网账号和密码后再启用多拨。'), 'warning');
+						return;
+					}
+
+					self._mdSaving = true;
+					mdSaveBtn.disabled = true;
+					mdSaveBtn.textContent = '正在应用配置...';
+
+					callMdSaveApply(
+						mdState.enabled,
+						mdActiveTab,
+						mdState.parent_iface || 'wan',
+						mdState.balance_mode || 'weighted',
+						mdState.sticky_mode || 'flow',
+						payloadTabs
+					).then(function(res) {
+						self._mdSaving = false;
+						mdSaveBtn.disabled = false;
+						syncSaveBtnLabel();
+						if (res && res.ok) {
+							var msg = res.enabled
+								? ('单线多拨已生效：自动创建 ' + (res.line_count || 0) + ' 条虚拟线路，已启动认证并接管 CampusMWAN 负载均衡。')
+								: '已关闭单线多拨并回退为单线模式。';
+							ui.addNotification(null, E('p', msg), 'info');
+						} else {
+							ui.addNotification(null, E('p', '应用失败：' + ((res && res.error) || '未知错误')), 'error');
+						}
+						doRefresh();
+						window.setTimeout(doRefresh, 2500);
+					}).catch(function(err) {
+						self._mdSaving = false;
+						mdSaveBtn.disabled = false;
+						syncSaveBtnLabel();
+						ui.addNotification(null, E('p', 'RPC 调用失败：' + String(err)), 'error');
+					});
+				}
+			}, '保存并应用多拨');
+
+			mdPanel = E('div', { 'class': 'cm-card', 'style': 'margin-bottom:14px;' }, [
+				E('div', { 'class': 'cm-md-top' }, [
+					E('div', {}, [
+						E('label', { 'class': 'cm-md-check' }, [
+							mdEnCb,
+							E('strong', {}, '启用单线多拨负载均衡（全自动托管）')
+						]),
+						E('p', { 'class': 'cm-md-sub' }, '只需填写账号密码并保存：系统自动创建 macvlan 虚拟网口、自动运行广东天翼认证并自动接管上方 eBPF 负载均衡，无需再手动配置其他页面。')
+					]),
+					mdAdvBtn
+				]),
+				mdAdvBox,
+				mdSummaryEl,
+				mdTabBar,
+				mdHintEl,
+				E('div', { 'class': 'cm-md-tblwrap' }, [
+					E('div', { 'style': 'overflow-x:auto;' }, [
+						E('table', { 'class': 'cm-md-tbl' }, [
+							E('thead', {}, E('tr', {}, [
+								E('th', { 'class': 'cm-md-idx' }, '#'),
+								E('th', {}, '校园网账号'),
+								E('th', {}, '密码'),
+								E('th', {}, '当前线路状态'),
+								E('th', { 'style': 'width:42px;text-align:center;' }, '')
+							])),
+							mdTbody
+						])
+					])
+				]),
+				E('div', { 'class': 'cm-md-foot' }, [
+					E('div', { 'class': 'cm-md-foot-g' }, [
+						mdAddBtn,
+						E('a', {
+							'class': 'cbi-button cbi-button-neutral',
+							'href': L.url('admin', 'services', 'campusauth', 'files')
+						}, '查看认证日志 →')
+					]),
+					E('div', { 'class': 'cm-md-foot-g' }, [
+						E('button', {
+							'type': 'button',
+							'class': 'cbi-button cbi-button-neutral',
+							'click': function() { doRefresh(); }
+						}, '刷新状态'),
+						mdSaveBtn
+					])
+				])
+			]);
+
+			modeBtnMd = E('button', {
+				'type': 'button',
+				'class': 'cm-modebtn' + (workspaceTab === 'multidial' ? ' active' : ''),
+				'click': function() { applyWorkspaceTab('multidial'); refreshMdOnly(); }
+			}, [
+				mdTabDot,
+				E('span', {}, '单线多拨（校园网叠加）')
+			]);
+
+			modeBtnPhys = E('button', {
+				'type': 'button',
+				'class': 'cm-modebtn' + (workspaceTab === 'physical' ? ' active' : ''),
+				'click': function() { applyWorkspaceTab('physical'); }
+			}, '物理多 WAN 与高级分流规则');
+
+			modeBarNode = E('div', { 'class': 'cm-modebar' }, [
+				E('div', { 'class': 'cm-modegrp' }, [modeBtnMd, modeBtnPhys]),
+				E('span', { 'style': 'font-size:12px;opacity:.68;padding:0 6px;' },
+					'单根校园网线选「单线多拨」；接多条宽带/配高级分流规则选右侧')
+			]);
+
+			syncSaveBtnLabel();
+			updateMdSummary();
+			renderMdTable();
+		}
+
+		var doRefresh = function() {
+			var t0 = performance.now();
+			self._pollTick++;
+			var p1 = callStats().then(function(data) {
+				updateUI(data || {}, performance.now() - t0);
+			}).catch(function() {});
+			if (hasMd && (workspaceTab === 'multidial' || (self._pollTick % 2 === 0))) {
+				return Promise.all([p1, refreshMdOnly()]);
+			}
+			return p1;
+		};
+
+		var dashChildren = [
 			E('div', { 'class': 'cm-hero' }, [
 				E('div', {}, [
-					E('div', { 'style': 'font-size:18px;font-weight:700;margin-bottom:4px;' }, 'CampusMWAN · Rust + Aya eBPF 多线策略路由'),
-					E('div', { 'style': 'font-size:12.5px;opacity:.75;' }, '基于 br-lan eBPF (TCX / clsact) 的现代 mwan3 替代 · 最多支持 24 条 WAN 出口 · 仅占用 skb->mark 高 6 位 (0xFC000000)，与 ua2f-rs / campus-qos 零冲突共存。')
+					E('div', { 'style': 'font-size:18px;font-weight:700;margin-bottom:4px;' },
+						hasMd ? 'CampusMWAN · 多线分流与单线多拨' : 'CampusMWAN · Rust + Aya eBPF 多线策略路由'),
+					E('div', { 'style': 'font-size:12.5px;opacity:.75;' },
+						'基于 br-lan eBPF (TCX / clsact) 的现代 mwan3 替代 · 最多支持 24 条 WAN 出口 · 仅占用 skb->mark 高 6 位 (0xFC000000)，与 ua2f-rs / campus-qos 零冲突共存。')
 				]),
 				E('div', { 'class': 'cm-ctrls' }, [
 					E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function() { switchMode('failover'); } }, '主备容灾'),
@@ -254,15 +813,24 @@ return view.extend({
 				])
 			]),
 			E('div', { 'class': 'cm-bar' }, [
-				E('div', { 'class': 'cm-ctrls' }, [statusPill, modePill, stickyPill]),
+				E('div', { 'class': 'cm-ctrls' }, [statusPill, modePill, stickyPill, mdTopPill]),
 				rttPill
 			]),
 			E('div', { 'class': 'cm-grid' }, [kHealth.node, kRate.node, kSticky.node, kFailover.node]),
 			wanGrid
-		]);
+		];
+
+		if (hasMd) {
+			dashChildren.push(modeBarNode);
+			dashChildren.push(mdPanel);
+			dashChildren.push(physManagedBanner);
+		}
+
+		var dashboardNode = E('div', { 'class': 'cm-wrap' }, dashChildren);
 
 		if (initial && initial.data)
 			updateUI(initial.data, initial.rtt || 0);
+		applyWorkspaceTab(workspaceTab);
 		this._schedulePoll(doRefresh);
 
 		var m = new form.Map('campusmwan');
@@ -271,6 +839,7 @@ return view.extend({
 		s.render = function() { return dashboardNode; };
 
 		s = m.section(form.NamedSection, 'main', 'main', _('全局策略与分流模式'));
+		bindPhysSection(s);
 		var o = s.option(form.Flag, 'enabled', _('启用 CampusMWAN eBPF 多线引擎')); o.rmempty = false;
 		o = s.option(form.Value, 'iface', _('挂载 LAN 接口')); o.default = 'br-lan';
 		o = s.option(form.ListValue, 'mode', _('默认选路模式'));
@@ -287,9 +856,10 @@ return view.extend({
 		o = s.option(form.Value, 'sticky_timeout_s', _('粘滞超时时间 (秒)')); o.datatype = 'range(10,86400)'; o.default = '600';
 		o = s.option(form.Flag, 'manage_routes', _('自动维护每出口独立路由表与 ip rule fwmark')); o.default = '1'; o.rmempty = false;
 		o = s.option(form.Flag, 'flush_ct_on_fail', _('出口故障时定向清理该出口失效 conntrack')); o.default = '0'; o.rmempty = false;
-		o = s.option(form.Flag, 'preserve_mark', _('尊重已有高 4 位 fwmark（外部工具已标记时不覆盖）')); o.default = '0'; o.rmempty = false;
+		o = s.option(form.Flag, 'preserve_mark', _('尊重已有高 6 位 fwmark（外部工具已标记时不覆盖）')); o.default = '0'; o.rmempty = false;
 
 		s = m.section(form.GridSection, 'interface', _('WAN 出口接口与健康探测（最多 24 条）'));
+		bindPhysSection(s);
 		s.addremove = true;
 		s.anonymous = false;
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
@@ -309,6 +879,7 @@ return view.extend({
 		o = s.option(form.Value, 'up_count', _('恢复次数')); o.datatype = 'range(1,20)'; o.default = '2';
 
 		s = m.section(form.GridSection, 'rule', _('客户端 / 目标网段策略规则（LPM & Per-Client）'));
+		bindPhysSection(s);
 		s.addremove = true;
 		s.anonymous = true;
 		o = s.option(form.Flag, 'enabled', _('启用')); o.default = '1'; o.rmempty = false;
