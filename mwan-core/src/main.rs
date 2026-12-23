@@ -150,6 +150,7 @@ fn main() {
 
     let (mut tx, mut rx) = mpsc::channel::<HealthUpdate>();
     let initial_up: Vec<bool> = runtime.iter().map(|r| r.up).collect();
+    route_mgr.sync_local_out_rule(&cfg.wans, &initial_up, cfg.manage_routes);
     let mut prober = Some(ProberManager::start(&cfg.wans, &initial_up, tx.clone()));
     let mut exporter = StatsExporter::new(cfg.wans.len());
 
@@ -202,6 +203,7 @@ fn main() {
                         tx = ntx;
                         rx = nrx;
                         let up_vec: Vec<bool> = runtime.iter().map(|r| r.up).collect();
+                        route_mgr.sync_local_out_rule(&cfg.wans, &up_vec, cfg.manage_routes);
                         prober = Some(ProberManager::start(&cfg.wans, &up_vec, tx.clone()));
                         eprintln!(
                             "campus-mwan: hot-reloaded policy ({} WANs, mode={}, lpm={}, clients={})",
@@ -226,7 +228,7 @@ fn main() {
             Ok(upd) => {
                 apply_health_update(
                     &mut engine,
-                    &route_mgr,
+                    &mut route_mgr,
                     &cfg,
                     &mut runtime,
                     upd,
@@ -235,7 +237,7 @@ fn main() {
                 while let Ok(more) = rx.try_recv() {
                     apply_health_update(
                         &mut engine,
-                        &route_mgr,
+                        &mut route_mgr,
                         &cfg,
                         &mut runtime,
                         more,
@@ -254,6 +256,8 @@ fn main() {
         };
         if cfg.manage_routes && last_route_sync.elapsed() >= cur_route_interval {
             route_mgr.sync_routes(&cfg.wans, cfg.manage_routes);
+            let up_vec: Vec<bool> = runtime.iter().map(|r| r.up).collect();
+            route_mgr.sync_local_out_rule(&cfg.wans, &up_vec, cfg.manage_routes);
             last_route_sync = Instant::now();
         }
 
@@ -289,13 +293,14 @@ fn main() {
 
 fn apply_health_update(
     engine: &mut MwanEbpfEngine,
-    route_mgr: &RouteManager,
+    route_mgr: &mut RouteManager,
     cfg: &config::LoadedConfig,
     runtime: &mut [WanRuntimeState],
     upd: HealthUpdate,
     force_stats: &mut bool,
 ) {
     let idx = upd.slot as usize;
+    let mut need_local_sync = false;
     if let Some(rt) = runtime.get_mut(idx) {
         let was_up = rt.up;
         rt.up = upd.up;
@@ -304,6 +309,7 @@ fn apply_health_update(
         if upd.state_changed {
             rt.last_change = Instant::now();
             *force_stats = true;
+            need_local_sync = true;
             if let Some(w) = cfg.wans.get(idx) {
                 eprintln!(
                     "campus-mwan: WAN {} ({}) -> {} (rtt={:.1}ms, loss={:.0}%)",
@@ -318,6 +324,10 @@ fn apply_health_update(
                 }
             }
         }
+    }
+    if need_local_sync {
+        let up_vec: Vec<bool> = runtime.iter().map(|r| r.up).collect();
+        route_mgr.sync_local_out_rule(&cfg.wans, &up_vec, cfg.manage_routes);
     }
     if let Err(e) = engine.update_wan_health(upd.slot, upd.up, upd.rtt_us) {
         eprintln!("campus-mwan: update_wan_health slot {} failed: {e}", upd.slot);

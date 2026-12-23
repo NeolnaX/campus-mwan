@@ -10,6 +10,7 @@ use crate::config::WanConfig;
 const SUPPRESS_RULE_PREF: u32 = 900;
 const WAN_RULE_PREF_BASE: u32 = 1000;
 const WAN_SRC_RULE_PREF_BASE: u32 = 1100;
+const LOCAL_OUT_RULE_PREF: u32 = 1150;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ManagedSlot {
@@ -24,6 +25,8 @@ pub struct RouteManager {
     global_arp_configured: bool,
     /// slot -> synced routing state
     managed_slots: BTreeMap<u32, ManagedSlot>,
+    /// Currently installed router-local output table (`pref 1150 iif lo lookup <tbl>`)
+    local_out_table: Option<u32>,
 }
 
 impl Default for RouteManager {
@@ -38,6 +41,7 @@ impl RouteManager {
             installed_suppress: false,
             global_arp_configured: false,
             managed_slots: BTreeMap::new(),
+            local_out_table: None,
         }
     }
 
@@ -230,6 +234,45 @@ impl RouteManager {
         }
     }
 
+    /// Routes router-originated internet traffic (sysntpd NTP, QoS latency prober, opkg/curl)
+    /// through the lowest-metric healthy managed WAN (`pref 1150 iif lo lookup <tbl>`).
+    /// Runs AFTER `pref 900` (connected subnets), `1000+slot` (fwmark auth), and `1100+slot`
+    /// (`from <wan_ip>` health prober), and BEFORE `main` (which may have an unauthenticated
+    /// parent `wan` default route in single-line macvlan multi-dial setups).
+    pub fn sync_local_out_rule(
+        &mut self,
+        wans: &[WanConfig],
+        runtime_up: &[bool],
+        manage_routes: bool,
+    ) {
+        if !manage_routes {
+            return;
+        }
+        let target = pick_local_out_table(wans, runtime_up, &self.managed_slots);
+        let pref = LOCAL_OUT_RULE_PREF.to_string();
+        match target {
+            Some(tbl) => {
+                let existing = read_ip_rules();
+                if self.local_out_table == Some(tbl)
+                    && has_local_out_rule(&existing, LOCAL_OUT_RULE_PREF, tbl)
+                {
+                    return;
+                }
+                while run_ip(&["rule", "del", "pref", &pref]) {}
+                let tbl_s = tbl.to_string();
+                if run_ip(&["rule", "add", "pref", &pref, "iif", "lo", "lookup", &tbl_s]) {
+                    self.local_out_table = Some(tbl);
+                }
+            }
+            None => {
+                if self.local_out_table.is_some() {
+                    while run_ip(&["rule", "del", "pref", &pref]) {}
+                    self.local_out_table = None;
+                }
+            }
+        }
+    }
+
     /// Optional targeted conntrack flush ONLY for the failed WAN's IP (never global flush).
     pub fn flush_conntrack_for_wan(&self, dev: &str) {
         if let Some(wan_ip) = discover_iface_ipv4(dev) {
@@ -242,6 +285,11 @@ impl RouteManager {
 
     /// Cleanly removes all `campus-mwan`-managed `ip rule` and routing table entries.
     pub fn cleanup(&mut self) {
+        if self.local_out_table.is_some() {
+            let pref = LOCAL_OUT_RULE_PREF.to_string();
+            while run_ip(&["rule", "del", "pref", &pref]) {}
+            self.local_out_table = None;
+        }
         if self.installed_suppress {
             let pref = SUPPRESS_RULE_PREF.to_string();
             while run_ip(&["rule", "del", "pref", &pref]) {}
@@ -320,6 +368,46 @@ fn has_src_rule(rules: &str, pref: u32, wan_ip: Ipv4Addr, table_id: u32) -> bool
             && (t.contains(&from_host) || t.contains(&from_cidr))
             && t.contains(&tbl_tok)
     })
+}
+
+fn has_local_out_rule(rules: &str, pref: u32, table_id: u32) -> bool {
+    let prefix = format!("{pref}:");
+    let tbl_tok = format!("lookup {table_id}");
+    rules.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with(&prefix) && t.contains("iif lo") && t.contains(&tbl_tok)
+    })
+}
+
+fn pick_local_out_table(
+    wans: &[WanConfig],
+    runtime_up: &[bool],
+    managed_slots: &BTreeMap<u32, ManagedSlot>,
+) -> Option<u32> {
+    let mut best: Option<(u32, u32, u32)> = None; // (metric, slot, table_id)
+    for (idx, wan) in wans.iter().enumerate() {
+        if !wan.enabled {
+            continue;
+        }
+        let is_up = runtime_up.get(idx).copied().unwrap_or(false);
+        if !is_up {
+            continue;
+        }
+        let has_route = is_p2p_dev(&wan.dev)
+            || wan.gateway.is_some()
+            || managed_slots
+                .get(&wan.slot)
+                .and_then(|s| s.gateway)
+                .is_some();
+        if !has_route {
+            continue;
+        }
+        let key = (wan.metric, wan.slot, wan.table_id);
+        if best.map_or(true, |b| (key.0, key.1) < (b.0, b.1)) {
+            best = Some(key);
+        }
+    }
+    best.map(|(_, _, tbl)| tbl)
 }
 
 fn set_global_multiwan_arp_sysctls() {
@@ -518,5 +606,40 @@ mdm2\t00D4090A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
             Ipv4Addr::new(10, 9, 212, 156),
             1002
         ));
+
+        let local_rules = "1150:\tfrom all iif lo lookup 1001\n";
+        assert!(has_local_out_rule(local_rules, 1150, 1001));
+        assert!(!has_local_out_rule(local_rules, 1150, 1000));
+    }
+
+    #[test]
+    fn picks_lowest_metric_healthy_wan_for_local_out_rule() {
+        let make_wan = |slot: u32, dev: &str, metric: u32, gw: Option<Ipv4Addr>| WanConfig {
+            slot,
+            name: format!("md_{slot}"),
+            dev: dev.to_string(),
+            enabled: true,
+            weight: 1,
+            metric,
+            table_id: 1000 + slot,
+            fwmark: (slot + 1) << 26,
+            gateway: gw,
+            probe_mode: crate::config::ProbeMode::Tcp,
+            targets: vec![],
+            interval_ms: 3000,
+            timeout_ms: 1500,
+            down_count: 5,
+            up_count: 2,
+        };
+        let wans = vec![
+            make_wan(0, "mdw1", 100, Some(Ipv4Addr::new(10, 9, 212, 254))),
+            make_wan(1, "mdm2", 110, Some(Ipv4Addr::new(10, 9, 212, 254))),
+        ];
+        let slots = BTreeMap::new();
+        assert_eq!(pick_local_out_table(&wans, &[true, true], &slots), Some(1000));
+        // Fails over router-local NTP/prober traffic to mdm2 when mdw1 is down
+        assert_eq!(pick_local_out_table(&wans, &[false, true], &slots), Some(1001));
+        // Returns None when all WANs are down
+        assert_eq!(pick_local_out_table(&wans, &[false, false], &slots), None);
     }
 }
